@@ -51,8 +51,6 @@ except ValueError:
 
 CHANNELS = [ch.strip() for ch in os.getenv("CHANNELS", "").split(",") if ch.strip()]
 
-FORBIDDEN_USER_IDS = {int(uid) for uid in os.getenv("FORBIDDEN_USER_IDS", "").split(",") if uid.strip()}
-
 bot = Bot(
     token=BOT_TOKEN,
     default=DefaultBotProperties(parse_mode=ParseMode.HTML),
@@ -449,18 +447,6 @@ async def handle_publish(message: types.Message, state: FSMContext):
     )
     await state.clear()
 
-# ====================== УДАЛЕНИЕ СООБЩЕНИЙ ======================
-@dp.message()
-async def auto_delete_forbidden_messages(message: types.Message):
-    if not message.from_user:
-        return
-
-    if message.from_user.id in FORBIDDEN_USER_IDS:
-        try:
-            await message.delete()
-        except Exception:
-            pass
-
 # ====================== ЗАПУСК ======================
 async def main():
     await bot.delete_webhook(drop_pending_updates=True)
@@ -480,4 +466,5 @@ if __name__ == "__main__":
         asyncio.run(main())
     except (KeyboardInterrupt, SystemExit):
         logger.info("🛑 Остановлено пользователем")
+
 
