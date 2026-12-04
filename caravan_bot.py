@@ -40,7 +40,7 @@ if not BOT_TOKEN:
 
 WEB_APP_URL = os.getenv(
     "WEB_APP_URL",
-    "https://visero-svg.github.io/caravan_official_bot/index.html",
+    "https://visero-svg.github.io/caravan_official_bot/Caravan_Hikes.html",
 )
 
 # Пример: https://caravan-hikes-bot.onrender.com  (без слэша в конце)
