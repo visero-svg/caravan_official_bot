@@ -2,78 +2,89 @@ import asyncio
 import json
 import logging
 import os
-import re
 from datetime import date, timedelta
+from typing import Optional
 from urllib.parse import quote_plus
 
 import aiohttp
-from aiogram import Bot, Dispatcher, types, F
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
+from aiohttp import web
+
+from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
-    WebAppInfo,
     BotCommand,
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
-    ForceReply,
+    WebAppInfo,
 )
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from dotenv import load_dotenv
+
 
 # ====================== ЛОГИРОВАНИЕ ======================
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
 logger = logging.getLogger(__name__)
 
-# ====================== CONFIG ======================
-load_dotenv()
 
+# ====================== CONFIG ======================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
-    raise ValueError("❌ BOT_TOKEN не найден в переменных окружения / .env")
+    raise ValueError("❌ Критическая ошибка: переменная окружения BOT_TOKEN не найдена!")
 
 WEB_APP_URL = os.getenv(
     "WEB_APP_URL",
-    "https://visero-svg.github.io/caravan_hikes_bot/Caravan_Hikes.html",
+    "https://visero-svg.github.io/caravan_official_bot/index.html",
 )
+
+# Пример: https://caravan-hikes-bot.onrender.com  (без слэша в конце)
+WEBHOOK_BASE_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
+WEBHOOK_PATH = "/webhook"
 
 try:
     ALLOWED_USER_IDS = {
-        int(uid) for uid in os.getenv("ALLOWED_USER_IDS", "").split(",") if uid.strip()
+        int(uid.strip())
+        for uid in os.getenv("ALLOWED_USER_IDS", "").split(",")
+        if uid.strip()
     }
 except ValueError:
-    logger.error("❌ Ошибка парсинга ALLOWED_USER_IDS")
+    logger.error("❌ Ошибка парсинга ALLOWED_USER_IDS. Используйте числа через запятую.")
     ALLOWED_USER_IDS = set()
 
-CHANNELS = [ch.strip() for ch in os.getenv("CHANNELS", "").split(",") if ch.strip()]
+CHANNELS = [
+    ch.strip()
+    for ch in os.getenv("CHANNELS", "").split(",")
+    if ch.strip()
+]
 
-bot = Bot(
-    token=BOT_TOKEN,
-    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-)
+if not ALLOWED_USER_IDS:
+    logger.warning("⚠️ ALLOWED_USER_IDS пуст — доступ будет закрыт для всех.")
+if not CHANNELS:
+    logger.warning("⚠️ CHANNELS пуст — публикация никуда не пойдёт.")
+
+
+# ====================== ИНИЦИАЛИЗАЦИЯ ======================
+bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+
 
 # ====================== STATES ======================
 class HikePublishState(StatesGroup):
     waiting_for_photos = State()
 
-# ====================== HELPERS ======================
-def escape_html(text: str) -> str:
-    """Экранирование только «сырого» пользовательского текста (без HTML-тегов)."""
-    if not text:
-        return ""
-    return (
-        text.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
 
+# ====================== HELPERS ======================
 def create_google_calendar_link(
-    title: str, start_date: str, n_days: int, description: str = ""
+    title: str,
+    start_date: str,
+    n_days: int,
+    description: str = "",
 ) -> str:
     try:
         start = date.today()
@@ -81,29 +92,44 @@ def create_google_calendar_link(
             try:
                 start = date.fromisoformat(str(start_date).strip())
             except ValueError:
-                logger.warning(f"⚠️ Неверная дата: {start_date}, берём сегодня")
+                logger.warning(f"⚠️ Неверный формат даты: {start_date}, используем сегодня")
 
         try:
             n_days = max(1, int(n_days) if str(n_days).strip() else 1)
-        except ValueError:
+        except (ValueError, TypeError):
             n_days = 1
 
         end = start + timedelta(days=n_days)
         start_str = start.strftime("%Y%m%d")
         end_str = end.strftime("%Y%m%d")
 
-        clean_title = (title or "Поход").split("\n")[0][:100]
+        # Убираем HTML-теги из названия для календаря
+        clean_title = title
+        for tag in ("<b>", "</b>", "<i>", "</i>", "<u>", "</u>"):
+            clean_title = clean_title.replace(tag, "")
+        clean_title = clean_title.split("\n")[0][:100].strip() or "Поход"
         event_title = f"Поход: {clean_title}"
 
         link = (
-            "https://www.google.com/calendar/render?action=TEMPLATE"
+            f"https://www.google.com/calendar/render?action=TEMPLATE"
             f"&text={quote_plus(event_title)}"
             f"&dates={start_str}/{end_str}"
         )
+        if description:
+            # Для details тоже лучше без HTML
+            plain_desc = description
+            for tag in ("<b>", "</b>", "<i>", "</i>", "<u>", "</u>"):
+                plain_desc = plain_desc.replace(tag, "")
+            # Упрощаем ссылки: оставляем только текст
+            import re
+            plain_desc = re.sub(r'<a\s+href=["\'][^"\']*["\'][^>]*>(.*?)</a>', r'\1', plain_desc, flags=re.I)
+            link += f"&details={quote_plus(plain_desc[:500])}"
+
         return link
     except Exception as e:
-        logger.error(f"❌ Ошибка ссылки календаря: {e}", exc_info=True)
+        logger.error(f"❌ Ошибка генерации ссылки календаря: {e}", exp_info=True)
         return "https://calendar.google.com"
+
 
 # ====================== КОМАНДЫ ======================
 BOT_COMMANDS = [
@@ -113,51 +139,6 @@ BOT_COMMANDS = [
     BotCommand(command="weather", description="Прогноз погоды"),
 ]
 
-async def on_startup():
-    try:
-        await bot.set_my_commands(BOT_COMMANDS)
-        logger.info("✅ Команды установлены")
-    except Exception as e:
-        logger.error(f"❌ Ошибка set_my_commands: {e}")
-
-# ====================== /start /form ======================
-@dp.message(Command("start"))
-async def cmd_start(message: types.Message):
-    await message.answer(
-        "👋 Привет! Я бот для публикации походов.\n\n"
-        "Нажми кнопку ниже или используй /form",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text="Открыть форму 🚀",
-                        web_app=WebAppInfo(url=WEB_APP_URL),
-                    )
-                ]
-            ]
-        ),
-    )
-
-@dp.message(Command("form"))
-async def cmd_form(message: types.Message, state: FSMContext):
-    if message.from_user.id not in ALLOWED_USER_IDS:
-        await message.answer("❌ Доступ запрещён.")
-        return
-    await state.clear()
-    await message.answer(
-        "Нажмите кнопку ниже для открытия формы.",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=[
-                [
-                    KeyboardButton(
-                        text="Открыть форму 🚀",
-                        web_app=WebAppInfo(url=WEB_APP_URL),
-                    )
-                ]
-            ],
-            resize_keyboard=True,
-        ),
-    )
 
 # ====================== ПОГОДА ======================
 WEATHER_CODES = {
@@ -182,12 +163,50 @@ WEATHER_CODES = {
 }
 
 LOCATION_KEYBOARD = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="Отправить местоположение 📍", request_location=True)]
-    ],
+    keyboard=[[KeyboardButton(text="Отправить местоположение 📍", request_location=True)]],
     resize_keyboard=True,
     one_time_keyboard=True,
 )
+
+
+# ====================== ХЭНДЛЕРЫ ======================
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    await message.answer(
+        "👋 Привет! Я бот для публикации походов.\n\n"
+        "Нажми кнопку ниже или используй /form",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="Открыть форму 🚀",
+                    web_app=WebAppInfo(url=WEB_APP_URL),
+                )
+            ]]
+        ),
+    )
+
+
+@dp.message(Command("form"))
+async def cmd_form(message: types.Message, state: FSMContext):
+    if message.from_user.id not in ALLOWED_USER_IDS:
+        await message.answer("❌ Доступ запрещён.")
+        return
+
+    await state.clear()
+    await message.answer(
+        "Нажмите кнопку ниже для открытия формы.",
+        reply_markup=ReplyKeyboardMarkup(
+            keyboard=[[
+                KeyboardButton(
+                    text="Открыть форму 🚀",
+                    web_app=WebAppInfo(url=WEB_APP_URL),
+                )
+            ]],
+            resize_keyboard=True,
+        ),
+    )
+
 
 @dp.message(Command("weather"))
 async def cmd_weather(message: types.Message):
@@ -195,6 +214,7 @@ async def cmd_weather(message: types.Message):
         "Отправьте ваше местоположение, чтобы получить прогноз погоды на 5 дней.",
         reply_markup=LOCATION_KEYBOARD,
     )
+
 
 @dp.message(F.location)
 async def handle_location(message: types.Message):
@@ -205,55 +225,76 @@ async def handle_location(message: types.Message):
         url = (
             f"https://api.open-meteo.com/v1/forecast?"
             f"latitude={lat}&longitude={lon}"
-            f"&current=temperature_2m,apparent_temperature,weather_code,cloud_cover,precipitation,wind_speed_10m"
-            f"&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,cloud_cover_mean"
+            f"&current=temperature_2m,apparent_temperature,weather_code,"
+            f"cloud_cover,precipitation,wind_speed_10m"
+            f"&daily=weather_code,temperature_2m_max,temperature_2m_min,"
+            f"precipitation_sum,precipitation_probability_max,cloud_cover_mean"
             f"&timezone=auto"
         )
         try:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+            timeout = aiohttp.ClientTimeout(total=10)
+            async with session.get(url, timeout=timeout) as resp:
                 if resp.status != 200:
                     await message.answer("❌ Не удалось получить данные о погоде.")
                     return
                 data = await resp.json()
         except Exception as e:
-            logger.error(f"Ошибка погоды: {e}")
-            await message.answer("❌ Ошибка подключения к сервису погоды.")
+            logger.error(f"Ошибка запроса погоды: {e}")
+            await message.answer("❌ Произошла ошибка при подключении к сервису погоды.")
             return
 
     current = data["current"]
+    temp = current["temperature_2m"]
+    feels_like = current["apparent_temperature"]
     description = WEATHER_CODES.get(current["weather_code"], "Неизвестно")
+    cloud_cover = current["cloud_cover"]
+    precipitation = current["precipitation"]
+    wind = current["wind_speed_10m"]
 
     weather_text = (
-        f"🌍 <b>Погода сейчас:</b>\n\n"
-        f"🌡 Температура: {current['temperature_2m']}°C "
-        f"(ощущается как {current['apparent_temperature']}°C)\n"
+        f"🌍 <b>Погода по вашим координатам сейчас:</b>\n\n"
+        f"🌡 Температура: {temp}°C (ощущается как {feels_like}°C)\n"
         f"📝 Описание: {description}\n"
-        f"☁ Облачность: {current['cloud_cover']}%\n"
-        f"🌧 Осадки: {current['precipitation']} мм/ч\n"
-        f"💨 Ветер: {current['wind_speed_10m']} м/с\n\n"
+        f"☁ Облачность: {cloud_cover}%\n"
+        f"🌧 Осадки: {precipitation} мм/ч\n"
+        f"💨 Ветер: {wind} м/с\n\n"
         f"📅 <b>Прогноз на 5 дней:</b>\n\n"
     )
 
     daily = data["daily"]
     for i in range(min(5, len(daily["time"]))):
-        desc = WEATHER_CODES.get(daily["weather_code"][i], "Неизвестно")
+        day_date = daily["time"][i]
+        day_temp = daily["temperature_2m_max"][i]
+        night_temp = daily["temperature_2m_min"][i]
+        code = daily["weather_code"][i]
+        desc = WEATHER_CODES.get(code, "Неизвестно")
+        precip_sum = daily["precipitation_sum"][i]
+        precip_prob = daily["precipitation_probability_max"][i]
+        cloud_mean = daily["cloud_cover_mean"][i]
+
         weather_text += (
-            f"📅 <b>{daily['time'][i]}</b>:\n"
+            f"📅 <b>{day_date}</b>:\n"
             f" 🌤 {desc}\n"
-            f" 🌡 Днём: {daily['temperature_2m_max'][i]}°C | "
-            f"Ночью: {daily['temperature_2m_min'][i]}°C\n"
-            f" ☁ Облачность: {daily['cloud_cover_mean'][i]}%\n"
-            f" 💧 Осадки: {daily['precipitation_sum'][i]} мм "
-            f"(вероятность {daily['precipitation_probability_max'][i]}%)\n\n"
+            f" 🌡 Днём: {day_temp}°C | Ночью: {night_temp}°C\n"
+            f" ☁ Облачность: {cloud_mean}%\n"
+            f" 💧 Осадки: {precip_sum} мм (вероятность {precip_prob}%)\n\n"
         )
 
-    await message.answer(weather_text, reply_markup=ReplyKeyboardRemove())
+    await message.answer(
+        weather_text,
+        parse_mode="HTML",
+        reply_markup=ReplyKeyboardRemove(),
+    )
 
-# ====================== /testpublish ======================
+
 @dp.message(Command("testpublish"))
 async def cmd_testpublish(message: types.Message):
     if message.from_user.id not in ALLOWED_USER_IDS:
         await message.answer("❌ Доступ запрещён.")
+        return
+
+    if not CHANNELS:
+        await message.answer("⚠️ Список каналов пуст (CHANNELS).")
         return
 
     await message.answer("🔍 Проверяю права публикации в каналах...")
@@ -278,69 +319,60 @@ async def cmd_testpublish(message: types.Message):
                 report += f" • Удалять: {'✅' if can_delete else '⚠️'}\n"
 
                 if can_post:
-                    test_msg = await bot.send_message(chat.id, "🧪 Тест прав бота")
+                    test_msg = await bot.send_message(
+                        chat.id,
+                        "🧪 Тест прав бота",
+                        parse_mode="HTML",
+                    )
                     await test_msg.delete()
-                    report += "✅ Тест отправка+удаление — ОК!\n"
+                    report += "✅ Тест отправка + удаление — ОК!\n"
             else:
                 report += f"❌ Статус: {member.status} (не админ)\n"
         except Exception as e:
             err = str(e).lower()
             if "not found" in err or "forbidden" in err:
-                report += "❌ Бот не добавлен в канал или неверный ID/username\n"
+                report += "❌ Бот не добавлен в канал или указан неверный ID/username\n"
             else:
                 report += f"❌ Ошибка API: {str(e)[:120]}\n"
 
         results.append(report)
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.25)
 
-    await message.answer("📋 <b>Проверка завершена</b>\n\n" + "\n".join(results))
+    final_report = "\n".join(results)
+    await message.answer(
+        f"📋 <b>Проверка завершена</b>\n\n{final_report}",
+        parse_mode="HTML",
+    )
+
 
 # ====================== ПУБЛИКАЦИЯ ======================
-import re
 
-def truncate_html(text: str, max_len: int = 900) -> str:
-    """
-    Обрезает текст, не ломая HTML-теги.
-    Если после обрезки теги не сбалансированы — отрезает до последнего
-    полного закрывающего тега.
-    """
-    if len(text) <= max_len:
-        return text
-
-    cut = text[:max_len]
-
-    # Убираем незакрытый хвост вида <a href="... или <b
-    cut = re.sub(r"<[^>]*$", "", cut)
-
-    # Подсчёт открытых/закрытых простых тегов, которые мы используем
-    for tag in ("a", "b", "i", "u", "s", "code", "pre"):
-        opens = len(re.findall(rf"<{tag}(?:\s[^>]*)?>", cut, flags=re.I))
-        closes = len(re.findall(rf"</{tag}>", cut, flags=re.I))
-        # Добавляем недостающие закрывающие теги в конец
-        if opens > closes:
-            cut += ("</" + tag + ">") * (opens - closes)
-
-    return cut.rstrip() + "…"
-
-async def send_post(chat_id: str, text: str, photo_id: str | None = None):
+async def send_post(
+    chat_id: str,
+    text: str,
+    photo_file_id: Optional[str] = None,
+) -> bool:
+    """Отправляет пост в канал. Возвращает True при успехе."""
     try:
-        target = str(chat_id).strip()
-        if not photo_id:
-            await bot.send_message(
-                chat_id=target,
-                text=text,
-                disable_web_page_preview=True,
+        if photo_file_id:
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=photo_file_id,
+                caption=text,
+                parse_mode="HTML",
             )
         else:
-            caption = text if len(text) <= 1024 else truncate_html(text, 1000)
-            await bot.send_photo(
-                chat_id=target,
-                photo=photo_id,
-                caption=caption,
+            await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
             )
-        logger.info(f"✅ Отправлено в {target}")
+        return True
     except Exception as e:
-        logger.error(f"❌ Ошибка отправки в {chat_id}: {e}", exc_info=True)
+        logger.error(f"❌ Ошибка отправки в {chat_id}: {e}")
+        return False
+
 
 @dp.message(F.web_app_data)
 async def handle_web_app(message: types.Message, state: FSMContext):
@@ -350,121 +382,189 @@ async def handle_web_app(message: types.Message, state: FSMContext):
 
     try:
         payload = json.loads(message.web_app_data.data)
-    except (Exception, ValueError):
+    except (json.JSONDecodeError, TypeError, ValueError):
         await message.answer("❌ Ошибка данных формы.")
         return
 
-    # HTML из формы — не экранируем целиком
     raw_text = (payload.get("text") or "").strip()
     if not raw_text:
         await message.answer("❌ Текст пустой.")
         return
 
-    # Безопасная обрезка (не режет теги посередине)
-    raw_text = truncate_html(raw_text, max_len=700)
+    # Ограничиваем длину под лимит подписи Telegram (~1024 символа с HTML)
+    if len(raw_text) > 900:
+        raw_text = raw_text[:897] + "..."
 
-    # Заголовок для календаря без HTML
-    first_line = re.sub(r"<[^>]+>", "", raw_text.split("\n")[0])[:50].strip() or "Поход"
+    # ВАЖНО:
+    # Текст из Web App уже содержит HTML (<b>, <a href="..."> и т.д.).
+    # Его НЕЛЬЗЯ пропускать через escape_html — иначе форматирование слетит.
+    post_body = raw_text
 
+    calendar_title = raw_text.split("\n")[0][:80]
     calendar_link = create_google_calendar_link(
-        title=first_line,
+        title=calendar_title,
         start_date=payload.get("startDate"),
         n_days=payload.get("nDays", 1),
-        description=re.sub(r"<[^>]+>", "", raw_text)[:200],
+        description=raw_text,
     )
 
-    # href в кавычках, теги закрыты
     footer = (
         '\n\n<a href="https://t.me/KARAVAN_Velo">Официальный чат велоклуба "Караван"</a>'
         "\n#veloclubcaravan"
     )
     cal_button = f'\n\n<a href="{calendar_link}">📅 Добавить в Google Calendar</a>'
 
-    post_html = raw_text + footer + cal_button
+    post_html = post_body + footer + cal_button
 
-    await state.update_data(saved_post_html=post_html)
+    # Сохраняем готовый HTML-пост в FSM
+    await state.update_data(post_html=post_html)
+    await state.set_state(HikePublishState.waiting_for_photos)
 
-    preview = (
-        "📝 <b>Макет вашего поста:</b>\n"
-        "=========================\n\n"
+    await message.answer(
+        f"📝 <b>Макет вашего поста:</b>\n"
+        f"=========================\n\n"
         f"{post_html}\n\n"
-        "=========================\n"
-        "▲ <b>ПРАВИЛА ПУБЛИКАЦИИ:</b> ▲\n"
-        "1. Нажмите на текст выше → <b>«Ответить» (Reply)</b>.\n"
-        "2. Прикрепите <b>одно фото</b> или отправьте любой текст — без фото."
+        f"=========================\n"
+        f"▲ <b>КАК ОПУБЛИКОВАТЬ:</b> ▲\n"
+        f"1. Прикрепите <b>одно фото</b> (ответом на это сообщение)\n"
+        f"   или отправьте любой текст — пост уйдёт без фото.\n"
+        f"2. Можно просто написать «ок» или «публикуем».",
+        reply_markup=ForceReply(selective=True),
+        parse_mode="HTML",
+        disable_web_page_preview=True,
     )
 
-    try:
-        await message.answer(
-            preview,
-            reply_markup=ForceReply(selective=True),
-            disable_web_page_preview=True,
-        )
-    except Exception as e:
-        # Если HTML из формы всё ещё битый — шлём как обычный текст
-        logger.error(f"HTML parse error: {e}")
-        plain = re.sub(r"<[^>]+>", "", post_html)
-        await message.answer(
-            "📝 Макет (без оформления — в форме битый HTML):\n"
-            "=========================\n\n"
-            f"{plain}\n\n"
-            "=========================\n"
-            "Ответьте на это сообщение с фото или текстом для публикации.",
-            reply_markup=ForceReply(selective=True),
-            parse_mode=None,
-            disable_web_page_preview=True,
-        )
-        await state.update_data(saved_post_html=plain)
-
-    await state.set_state(HikePublishState.waiting_for_photos)
 
 @dp.message(HikePublishState.waiting_for_photos)
 async def handle_publish(message: types.Message, state: FSMContext):
-    if not message.reply_to_message:
-        await message.answer(
-            "⚠️ Ответьте <b>«Ответить»</b> на сообщение с макетом поста."
-        )
-        return
-
-    data = await state.get_data()
-    post_html = data.get("saved_post_html")
-    if not post_html:
-        await message.answer("❌ Макет не найден. Откройте форму заново (/form).")
+    if message.from_user.id not in ALLOWED_USER_IDS:
+        await message.answer("❌ Доступ запрещён.")
         await state.clear()
         return
 
-    photo_id = message.photo[-1].file_id if message.photo else None
+    data = await state.get_data()
+    post_html = data.get("post_html")
 
-    success = 0
+    if not post_html:
+        await message.answer(
+            "❌ Данные поста потеряны. Откройте форму заново через /form"
+        )
+        await state.clear()
+        return
+
+    photo_file_id = None
+    if message.photo:
+        photo_file_id = message.photo[-1].file_id
+
+    if not CHANNELS:
+        await message.answer("⚠️ Список каналов пуст. Публикация невозможна.")
+        await state.clear()
+        return
+
+    success_count = 0
+    fail_count = 0
+
     for channel_id in CHANNELS:
-        await send_post(channel_id, post_html, photo_id)
-        success += 1
-        await asyncio.sleep(0.3)
+        ok = await send_post(channel_id, post_html, photo_file_id)
+        if ok:
+            success_count += 1
+        else:
+            fail_count += 1
+        await asyncio.sleep(0.15)
 
-    await message.answer(
-        f"🚀 Опубликовано в {success} канал(ах)!",
-        reply_markup=ReplyKeyboardRemove(),
-    )
+    status = f"🚀 Успешно опубликовано в {success_count} канал(ах)!"
+    if fail_count:
+        status += f"\n⚠️ Ошибок: {fail_count}"
+
+    await message.answer(status, reply_markup=ReplyKeyboardRemove())
     await state.clear()
 
-# ====================== ЗАПУСК ======================
-async def main():
-    await bot.delete_webhook(drop_pending_updates=True)
-    logger.info("🗑️ Webhook сброшен, pending updates очищены")
 
-    await on_startup()
+# ====================== STARTUP / SHUTDOWN ======================
 
-    logger.info("🚀 Бот запущен (Long Polling)")
+async def on_startup(app: web.Application = None):
+    """Выполняется один раз при старте приложения"""
     try:
-        await dp.start_polling(bot)
-    finally:
+        await bot.set_my_commands(BOT_COMMANDS)
+        logger.info("✅ Команды бота установлены")
+    except Exception as e:
+        logger.error(f"❌ Не удалось установить команды: {e}")
+
+    if WEBHOOK_BASE_URL:
+        webhook_url = f"{WEBHOOK_BASE_URL}{WEBHOOK_PATH}"
+        try:
+            await bot.set_webhook(
+                url=webhook_url,
+                drop_pending_updates=True,
+            )
+            logger.info(f"✅ Webhook установлен: {webhook_url}")
+        except Exception as e:
+            logger.error(f"❌ Ошибка установки webhook: {e}")
+    else:
+        logger.warning(
+            "⚠️ WEBHOOK_URL не задан. "
+            "Установите переменную окружения WEBHOOK_URL "
+            "(например https://your-app.onrender.com)"
+        )
+
+    logger.info("🤖 Бот успешно запущен")
+
+
+async def on_shutdown(app: web.Application = None):
+    """Корректное завершение"""
+    logger.info("🛑 Останавливаем бота...")
+    try:
         await bot.session.close()
-        logger.info("🛑 Сессия закрыта")
+    except Exception as e:
+        logger.error(f"Ошибка при закрытии сессии: {e}")
+
+
+# ====================== AIOHTTP ======================
+
+async def telegram_webhook_handler(request: web.Request) -> web.Response:
+    """Принимает обновления от Telegram"""
+    try:
+        data = await request.json()
+    except Exception:
+        return web.Response(text="Bad request", status=400)
+
+    try:
+        update = types.Update.model_validate(data, context={"bot": bot})
+        await dp.feed_update(bot=bot, update=update)
+    except Exception as e:
+        logger.error(f"🔥 Ошибка обработки обновления: {e}", exc_info=True)
+        return web.Response(text="ok", status=200)
+
+    return web.Response(text="ok", status=200)
+
+
+async def health_check(request: web.Request) -> web.Response:
+    """Health-check для Render"""
+    return web.Response(text="Bot is alive", status=200)
+
+
+def create_app() -> web.Application:
+    app = web.Application()
+
+    app.router.add_get("/", health_check)
+    app.router.add_get("/health", health_check)
+    app.router.add_post(WEBHOOK_PATH, telegram_webhook_handler)
+    app.router.add_post("/", telegram_webhook_handler)
+
+    app.on_startup.append(on_startup)
+    app.on_shutdown.append(on_shutdown)
+
+    return app
+
+
+def main():
+    port = int(os.environ.get("PORT", 8080))
+    app = create_app()
+    logger.info(f"🚀 Запуск сервера на 0.0.0.0:{port}")
+    web.run_app(app, host="0.0.0.0", port=port)
+
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
-        logger.info("🛑 Остановлено пользователем")
+    main()
 
 
