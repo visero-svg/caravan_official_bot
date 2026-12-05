@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from datetime import date, timedelta
 from typing import Optional
 from urllib.parse import quote_plus
@@ -15,6 +16,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BotCommand,
+    BufferedInputFile,
     ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -24,8 +26,9 @@ from aiogram.types import (
     WebAppInfo,
 )
 
+from calendar_storage import add_hike, get_calendar_file, update_calendar_html
 
-# ====================== ЛОГИРОВАНИЕ ======================
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -43,7 +46,6 @@ WEB_APP_URL = os.getenv(
     "https://visero-svg.github.io/caravan_official_bot/Caravan_Hikes.html",
 )
 
-# Пример: https://caravan-hikes-bot.onrender.com  (без слэша в конце)
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
 WEBHOOK_PATH = "/webhook"
 
@@ -54,7 +56,7 @@ try:
         if uid.strip()
     }
 except ValueError:
-    logger.error("❌ Ошибка парсинга ALLOWED_USER_IDS. Используйте числа через запятую.")
+    logger.error("❌ Ошибка парсинга ALLOWED_USER_IDS.")
     ALLOWED_USER_IDS = set()
 
 CHANNELS = [
@@ -69,17 +71,14 @@ if not CHANNELS:
     logger.warning("⚠️ CHANNELS пуст — публикация никуда не пойдёт.")
 
 
-# ====================== ИНИЦИАЛИЗАЦИЯ ======================
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
 
-# ====================== STATES ======================
 class HikePublishState(StatesGroup):
     waiting_for_photos = State()
 
 
-# ====================== HELPERS ======================
 def create_google_calendar_link(
     title: str,
     start_date: str,
@@ -92,7 +91,7 @@ def create_google_calendar_link(
             try:
                 start = date.fromisoformat(str(start_date).strip())
             except ValueError:
-                logger.warning(f"⚠️ Неверный формат даты: {start_date}, используем сегодня")
+                logger.warning(f"⚠️ Неверный формат даты: {start_date}")
 
         try:
             n_days = max(1, int(n_days) if str(n_days).strip() else 1)
@@ -103,63 +102,36 @@ def create_google_calendar_link(
         start_str = start.strftime("%Y%m%d")
         end_str = end.strftime("%Y%m%d")
 
-        # Убираем HTML-теги из названия для календаря
-        clean_title = title
-        for tag in ("<b>", "</b>", "<i>", "</i>", "<u>", "</u>"):
-            clean_title = clean_title.replace(tag, "")
+        clean_title = re.sub(r"<[^>]+>", "", title or "")
         clean_title = clean_title.split("\n")[0][:100].strip() or "Поход"
         event_title = f"Поход: {clean_title}"
 
-        link = (
+        return (
             f"https://www.google.com/calendar/render?action=TEMPLATE"
             f"&text={quote_plus(event_title)}"
             f"&dates={start_str}/{end_str}"
         )
-        if description:
-            # Для details тоже лучше без HTML
-            plain_desc = description
-            for tag in ("<b>", "</b>", "<i>", "</i>", "<u>", "</u>"):
-                plain_desc = plain_desc.replace(tag, "")
-            # Упрощаем ссылки: оставляем только текст
-            import re
-            plain_desc = re.sub(r'<a\s+href=["\'][^"\']*["\'][^>]*>(.*?)</a>', r'\1', plain_desc, flags=re.I)
-            link += f"&details={quote_plus(plain_desc[:500])}"
-
-        return link
     except Exception as e:
-        logger.error(f"❌ Ошибка генерации ссылки календаря: {e}", exp_info=True)
+        logger.error(f"❌ Ошибка генерации ссылки календаря: {e}", exc_info=True)
         return "https://calendar.google.com"
 
 
-# ====================== КОМАНДЫ ======================
 BOT_COMMANDS = [
     BotCommand(command="start", description="Запустить бота"),
     BotCommand(command="form", description="Открыть форму создания похода"),
+    BotCommand(command="calendar", description="Актуальный календарь походов"),
     BotCommand(command="testpublish", description="Проверить права публикации"),
     BotCommand(command="weather", description="Прогноз погоды"),
 ]
 
 
-# ====================== ПОГОДА ======================
 WEATHER_CODES = {
-    0: "Ясно ☀",
-    1: "Преимущественно ясно 🌤",
-    2: "Переменная облачность ⛅",
-    3: "Пасмурно ☁",
-    45: "Туман 🌫",
-    48: "Иней 🌫",
-    51: "Лёгкая морось 🌦",
-    53: "Морось 🌧",
-    55: "Сильная морось 🌧",
-    61: "Небольшой дождь 🌦",
-    63: "Дождь 🌧",
-    65: "Сильный дождь 🌧",
-    71: "Небольшой снег ❄",
-    73: "Снег ❄",
-    75: "Сильный снег ❄",
-    95: "Гроза ⛈",
-    96: "Гроза с градом ⛈",
-    99: "Гроза с сильным градом ⛈",
+    0: "Ясно ☀", 1: "Преимущественно ясно 🌤", 2: "Переменная облачность ⛅", 3: "Пасмурно ☁",
+    45: "Туман 🌫", 48: "Иней 🌫",
+    51: "Лёгкая морось 🌦", 53: "Морось 🌧", 55: "Сильная морось 🌧",
+    61: "Небольшой дождь 🌦", 63: "Дождь 🌧", 65: "Сильный дождь 🌧",
+    71: "Небольшой снег ❄", 73: "Снег ❄", 75: "Сильный снег ❄",
+    95: "Гроза ⛈", 96: "Гроза с градом ⛈", 99: "Гроза с сильным градом ⛈",
 }
 
 LOCATION_KEYBOARD = ReplyKeyboardMarkup(
@@ -168,8 +140,6 @@ LOCATION_KEYBOARD = ReplyKeyboardMarkup(
     one_time_keyboard=True,
 )
 
-
-# ====================== ХЭНДЛЕРЫ ======================
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
@@ -208,6 +178,25 @@ async def cmd_form(message: types.Message, state: FSMContext):
     )
 
 
+@dp.message(Command("calendar"))
+async def cmd_calendar(message: types.Message):
+    await message.answer("Формирую календарь, подождите...")
+
+    file_bytes = await get_calendar_file()
+    if not file_bytes:
+        await update_calendar_html()
+        file_bytes = await get_calendar_file()
+
+    if file_bytes:
+        document = BufferedInputFile(file_bytes, filename="calendar.html")
+        await message.answer_document(
+            document,
+            caption="Календарь походов (актуальная версия)",
+        )
+    else:
+        await message.answer("❌ Не удалось получить календарь.")
+
+
 @dp.message(Command("weather"))
 async def cmd_weather(message: types.Message):
     await message.answer(
@@ -244,47 +233,30 @@ async def handle_location(message: types.Message):
             return
 
     current = data["current"]
-    temp = current["temperature_2m"]
-    feels_like = current["apparent_temperature"]
-    description = WEATHER_CODES.get(current["weather_code"], "Неизвестно")
-    cloud_cover = current["cloud_cover"]
-    precipitation = current["precipitation"]
-    wind = current["wind_speed_10m"]
-
     weather_text = (
         f"🌍 <b>Погода по вашим координатам сейчас:</b>\n\n"
-        f"🌡 Температура: {temp}°C (ощущается как {feels_like}°C)\n"
-        f"📝 Описание: {description}\n"
-        f"☁ Облачность: {cloud_cover}%\n"
-        f"🌧 Осадки: {precipitation} мм/ч\n"
-        f"💨 Ветер: {wind} м/с\n\n"
+        f"🌡 Температура: {current['temperature_2m']}°C "
+        f"(ощущается как {current['apparent_temperature']}°C)\n"
+        f"📝 Описание: {WEATHER_CODES.get(current['weather_code'], 'Неизвестно')}\n"
+        f"☁ Облачность: {current['cloud_cover']}%\n"
+        f"🌧 Осадки: {current['precipitation']} мм/ч\n"
+        f"💨 Ветер: {current['wind_speed_10m']} м/с\n\n"
         f"📅 <b>Прогноз на 5 дней:</b>\n\n"
     )
 
     daily = data["daily"]
     for i in range(min(5, len(daily["time"]))):
-        day_date = daily["time"][i]
-        day_temp = daily["temperature_2m_max"][i]
-        night_temp = daily["temperature_2m_min"][i]
-        code = daily["weather_code"][i]
-        desc = WEATHER_CODES.get(code, "Неизвестно")
-        precip_sum = daily["precipitation_sum"][i]
-        precip_prob = daily["precipitation_probability_max"][i]
-        cloud_mean = daily["cloud_cover_mean"][i]
-
         weather_text += (
-            f"📅 <b>{day_date}</b>:\n"
-            f" 🌤 {desc}\n"
-            f" 🌡 Днём: {day_temp}°C | Ночью: {night_temp}°C\n"
-            f" ☁ Облачность: {cloud_mean}%\n"
-            f" 💧 Осадки: {precip_sum} мм (вероятность {precip_prob}%)\n\n"
+            f"📅 <b>{daily['time'][i]}</b>:\n"
+            f" 🌤 {WEATHER_CODES.get(daily['weather_code'][i], 'Неизвестно')}\n"
+            f" 🌡 Днём: {daily['temperature_2m_max'][i]}°C | "
+            f"Ночью: {daily['temperature_2m_min'][i]}°C\n"
+            f" ☁ Облачность: {daily['cloud_cover_mean'][i]}%\n"
+            f" 💧 Осадки: {daily['precipitation_sum'][i]} мм "
+            f"(вероятность {daily['precipitation_probability_max'][i]}%)\n\n"
         )
 
-    await message.answer(
-        weather_text,
-        parse_mode="HTML",
-        reply_markup=ReplyKeyboardRemove(),
-    )
+    await message.answer(weather_text, parse_mode="HTML", reply_markup=ReplyKeyboardRemove())
 
 
 @dp.message(Command("testpublish"))
@@ -306,24 +278,17 @@ async def cmd_testpublish(message: types.Message):
         try:
             chat = await bot.get_chat(ch)
             report += f"✅ Чат: {chat.title or chat.username or '—'}\n"
-
             member = await bot.get_chat_member(chat.id, bot_me.id)
             if member.status == "administrator":
                 report += "✅ Бот — администратор\n"
                 can_post = getattr(member, "can_post_messages", False)
                 can_media = getattr(member, "can_send_media_messages", True)
                 can_delete = getattr(member, "can_delete_messages", False)
-
                 report += f" • Публиковать: {'✅' if can_post else '❌'}\n"
                 report += f" • Медиа: {'✅' if can_media else '❌'}\n"
                 report += f" • Удалять: {'✅' if can_delete else '⚠️'}\n"
-
                 if can_post:
-                    test_msg = await bot.send_message(
-                        chat.id,
-                        "🧪 Тест прав бота",
-                        parse_mode="HTML",
-                    )
+                    test_msg = await bot.send_message(chat.id, "🧪 Тест прав бота", parse_mode="HTML")
                     await test_msg.delete()
                     report += "✅ Тест отправка + удаление — ОК!\n"
             else:
@@ -334,33 +299,16 @@ async def cmd_testpublish(message: types.Message):
                 report += "❌ Бот не добавлен в канал или указан неверный ID/username\n"
             else:
                 report += f"❌ Ошибка API: {str(e)[:120]}\n"
-
         results.append(report)
         await asyncio.sleep(0.25)
 
-    final_report = "\n".join(results)
-    await message.answer(
-        f"📋 <b>Проверка завершена</b>\n\n{final_report}",
-        parse_mode="HTML",
-    )
+    await message.answer("📋 <b>Проверка завершена</b>\n\n" + "\n".join(results), parse_mode="HTML")
 
 
-# ====================== ПУБЛИКАЦИЯ ======================
-
-async def send_post(
-    chat_id: str,
-    text: str,
-    photo_file_id: Optional[str] = None,
-) -> bool:
-    """Отправляет пост в канал. Возвращает True при успехе."""
+async def send_post(chat_id: str, text: str, photo_file_id: Optional[str] = None) -> bool:
     try:
         if photo_file_id:
-            await bot.send_photo(
-                chat_id=chat_id,
-                photo=photo_file_id,
-                caption=text,
-                parse_mode="HTML",
-            )
+            await bot.send_photo(chat_id=chat_id, photo=photo_file_id, caption=text, parse_mode="HTML")
         else:
             await bot.send_message(
                 chat_id=chat_id,
@@ -391,33 +339,35 @@ async def handle_web_app(message: types.Message, state: FSMContext):
         await message.answer("❌ Текст пустой.")
         return
 
-    # Ограничиваем длину под лимит подписи Telegram (~1024 символа с HTML)
     if len(raw_text) > 900:
         raw_text = raw_text[:897] + "..."
 
-    # ВАЖНО:
-    # Текст из Web App уже содержит HTML (<b>, <a href="..."> и т.д.).
-    # Его НЕЛЬЗЯ пропускать через escape_html — иначе форматирование слетит.
-    post_body = raw_text
+    calendar_title = re.sub(r"<[^>]+>", "", raw_text.split("\n")[0])[:80].strip() or "Поход"
+    start_date = payload.get("startDate") or date.today().isoformat()
+    n_days = payload.get("nDays", 1)
 
-    calendar_title = raw_text.split("\n")[0][:80]
     calendar_link = create_google_calendar_link(
         title=calendar_title,
-        start_date=payload.get("startDate"),
-        n_days=payload.get("nDays", 1),
+        start_date=start_date,
+        n_days=n_days,
         description=raw_text,
     )
+    safe_calendar_link = calendar_link.replace("&", "&amp;")
 
     footer = (
         '\n\n<a href="https://t.me/KARAVAN_Velo">Официальный чат велоклуба "Караван"</a>'
         "\n#veloclubcaravan"
     )
-    cal_button = f'\n\n<a href="{calendar_link}">📅 Добавить в Google Calendar</a>'
+    cal_button = f'\n\n<a href="{safe_calendar_link}">📅 Добавить в Google Calendar</a>'
+    post_html = raw_text + footer + cal_button
 
-    post_html = post_body + footer + cal_button
-
-    # Сохраняем готовый HTML-пост в FSM
-    await state.update_data(post_html=post_html)
+    await state.update_data(
+        post_html=post_html,
+        hike_title=calendar_title,
+        hike_start_date=start_date,
+        hike_days=n_days,
+        hike_description=re.sub(r"<[^>]+>", "", raw_text)[:500],
+    )
     await state.set_state(HikePublishState.waiting_for_photos)
 
     await message.answer(
@@ -444,17 +394,12 @@ async def handle_publish(message: types.Message, state: FSMContext):
 
     data = await state.get_data()
     post_html = data.get("post_html")
-
     if not post_html:
-        await message.answer(
-            "❌ Данные поста потеряны. Откройте форму заново через /form"
-        )
+        await message.answer("❌ Данные поста потеряны. Откройте форму заново через /form")
         await state.clear()
         return
 
-    photo_file_id = None
-    if message.photo:
-        photo_file_id = message.photo[-1].file_id
+    photo_file_id = message.photo[-1].file_id if message.photo else None
 
     if not CHANNELS:
         await message.answer("⚠️ Список каналов пуст. Публикация невозможна.")
@@ -463,7 +408,6 @@ async def handle_publish(message: types.Message, state: FSMContext):
 
     success_count = 0
     fail_count = 0
-
     for channel_id in CHANNELS:
         ok = await send_post(channel_id, post_html, photo_file_id)
         if ok:
@@ -471,6 +415,20 @@ async def handle_publish(message: types.Message, state: FSMContext):
         else:
             fail_count += 1
         await asyncio.sleep(0.15)
+
+    if success_count > 0:
+        try:
+            await add_hike(
+                date_str=data.get("hike_start_date") or date.today().isoformat(),
+                title=data.get("hike_title") or "Поход",
+                description=data.get("hike_description") or "",
+                meeting="",
+                leader="",
+                distance_km="",
+                days=int(data.get("hike_days") or 1),
+            )
+        except Exception as e:
+            logger.error(f"Ошибка сохранения похода в историю: {e}")
 
     status = f"🚀 Успешно опубликовано в {success_count} канал(ах)!"
     if fail_count:
@@ -480,10 +438,7 @@ async def handle_publish(message: types.Message, state: FSMContext):
     await state.clear()
 
 
-# ====================== STARTUP / SHUTDOWN ======================
-
 async def on_startup(app: web.Application = None):
-    """Выполняется один раз при старте приложения"""
     try:
         await bot.set_my_commands(BOT_COMMANDS)
         logger.info("✅ Команды бота установлены")
@@ -493,25 +448,17 @@ async def on_startup(app: web.Application = None):
     if WEBHOOK_BASE_URL:
         webhook_url = f"{WEBHOOK_BASE_URL}{WEBHOOK_PATH}"
         try:
-            await bot.set_webhook(
-                url=webhook_url,
-                drop_pending_updates=True,
-            )
+            await bot.set_webhook(url=webhook_url, drop_pending_updates=True)
             logger.info(f"✅ Webhook установлен: {webhook_url}")
         except Exception as e:
             logger.error(f"❌ Ошибка установки webhook: {e}")
     else:
-        logger.warning(
-            "⚠️ WEBHOOK_URL не задан. "
-            "Установите переменную окружения WEBHOOK_URL "
-            "(например https://your-app.onrender.com)"
-        )
+        logger.warning("⚠️ WEBHOOK_URL не задан")
 
     logger.info("🤖 Бот успешно запущен")
 
 
 async def on_shutdown(app: web.Application = None):
-    """Корректное завершение"""
     logger.info("🛑 Останавливаем бота...")
     try:
         await bot.session.close()
@@ -519,10 +466,7 @@ async def on_shutdown(app: web.Application = None):
         logger.error(f"Ошибка при закрытии сессии: {e}")
 
 
-# ====================== AIOHTTP ======================
-
 async def telegram_webhook_handler(request: web.Request) -> web.Response:
-    """Принимает обновления от Telegram"""
     try:
         data = await request.json()
     except Exception:
@@ -533,27 +477,22 @@ async def telegram_webhook_handler(request: web.Request) -> web.Response:
         await dp.feed_update(bot=bot, update=update)
     except Exception as e:
         logger.error(f"🔥 Ошибка обработки обновления: {e}", exc_info=True)
-        return web.Response(text="ok", status=200)
 
     return web.Response(text="ok", status=200)
 
 
 async def health_check(request: web.Request) -> web.Response:
-    """Health-check для Render"""
     return web.Response(text="Bot is alive", status=200)
 
 
 def create_app() -> web.Application:
     app = web.Application()
-
     app.router.add_get("/", health_check)
     app.router.add_get("/health", health_check)
     app.router.add_post(WEBHOOK_PATH, telegram_webhook_handler)
     app.router.add_post("/", telegram_webhook_handler)
-
     app.on_startup.append(on_startup)
     app.on_shutdown.append(on_shutdown)
-
     return app
 
 
@@ -566,5 +505,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
