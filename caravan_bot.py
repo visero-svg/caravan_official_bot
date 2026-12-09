@@ -71,7 +71,7 @@ if not CHANNELS:
     logger.warning("⚠️ CHANNELS пуст — публикация никуда не пойдёт.")
 
 FORBIDDEN_USER_IDS = {
-    int(uid) for uid in os.getenv("FORBIDDEN_USER_IDS", "").split(",") if uid.strip()
+    int(uid) for uid in os.getenv("FORBIDDEN_USER_IDS", "").split(",") if uid.strip()}
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
