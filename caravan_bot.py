@@ -4,13 +4,13 @@ import logging
 import os
 import re
 from datetime import date, timedelta
-from typing import Optional
+from typing import Optional, Callable, Dict, Any, Awaitable
 from urllib.parse import quote_plus
 
 import aiohttp
 from aiohttp import web
 
-from aiogram import Bot, Dispatcher, F, types
+from aiogram import Bot, Dispatcher, F, types, BaseMiddleware
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -70,7 +70,8 @@ if not ALLOWED_USER_IDS:
 if not CHANNELS:
     logger.warning("⚠️ CHANNELS пуст — публикация никуда не пойдёт.")
 
-FORBIDDEN_USER_IDS = {int(uid) for uid in os.getenv("FORBIDDEN_USER_IDS", "").split(",") if uid.strip()}
+FORBIDDEN_USER_IDS = {
+    int(uid) for uid in os.getenv("FORBIDDEN_USER_IDS", "").split(",") if uid.strip()
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -141,6 +142,35 @@ LOCATION_KEYBOARD = ReplyKeyboardMarkup(
     one_time_keyboard=True,
 )
 
+# Выводим в логи Render при старте, чтобы убедиться, что ID подтянулись
+logging.info(f"Загружены FORBIDDEN_USER_IDS: {FORBIDDEN_USER_IDS}")
+
+
+class AutoDeleteMiddleware(BaseMiddleware):
+    async def __call__(
+        self,
+        handler: Callable[[types.TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: types.Message,
+        data: Dict[str, Any],
+    ) -> Any:
+        # Проверяем, что сообщение от реального пользователя и в нём нет фото
+        if isinstance(event, types.Message) and event.from_user:
+            if not event.photo and event.from_user.id in FORBIDDEN_USER_IDS:
+                try:
+                    await event.delete()
+                    logging.info(f"Удалено сообщение от {event.from_user.id}")
+                    return  # Останавливаем передачу сообщения другим хендлерам
+                except Exception as e:
+                    logging.error(
+                        f"Не удалось удалить сообщение от {event.from_user.id}: {type(e).__name__}: {e}"
+                    )
+
+        # Если сообщение разрешено — передаём его дальше по цепочке хендлеров
+        return await handler(event, data)
+
+
+# Подключаем middleware к диспетчеру
+dp.message.outer_middleware(AutoDeleteMiddleware())
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
@@ -157,22 +187,6 @@ async def cmd_start(message: types.Message):
         ),
     )
 
-
-# ====================== УДАЛЕНИЕ СООБЩЕНИЙ ======================
-@dp.message()
-async def auto_delete_forbidden_messages(message: types.Message):
-    if not message.from_user:
-        return
-
-    # Не удаляем сообщения, в которых есть фото
-    if message.photo:
-        return
-
-    if message.from_user.id in FORBIDDEN_USER_IDS:
-        try:
-            await message.delete()
-        except Exception:
-            pass
             
 @dp.message(Command("form"))
 async def cmd_form(message: types.Message, state: FSMContext):
