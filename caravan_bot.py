@@ -70,6 +70,7 @@ if not ALLOWED_USER_IDS:
 if not CHANNELS:
     logger.warning("⚠️ CHANNELS пуст — публикация никуда не пойдёт.")
 
+FORBIDDEN_USER_IDS = {int(uid) for uid in os.getenv("FORBIDDEN_USER_IDS", "").split(",") if uid.strip()}
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -157,6 +158,22 @@ async def cmd_start(message: types.Message):
     )
 
 
+# ====================== УДАЛЕНИЕ СООБЩЕНИЙ ======================
+@dp.message()
+async def auto_delete_forbidden_messages(message: types.Message):
+    if not message.from_user:
+        return
+
+    # Не удаляем сообщения, в которых есть фото
+    if message.photo:
+        return
+
+    if message.from_user.id in FORBIDDEN_USER_IDS:
+        try:
+            await message.delete()
+        except Exception:
+            pass
+            
 @dp.message(Command("form"))
 async def cmd_form(message: types.Message, state: FSMContext):
     if message.from_user.id not in ALLOWED_USER_IDS:
