@@ -4,13 +4,13 @@ import logging
 import os
 import re
 from datetime import date, timedelta
-from typing import Optional, Callable, Dict, Any, Awaitable
+from typing import Any, Awaitable, Callable, Dict, Optional
 from urllib.parse import quote_plus
 
 import aiohttp
 from aiohttp import web
 
-from aiogram import Bot, Dispatcher, F, types, BaseMiddleware
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -65,13 +65,23 @@ CHANNELS = [
     if ch.strip()
 ]
 
+try:
+    FORBIDDEN_USER_IDS = {
+        int(uid.strip())
+        for uid in os.getenv("FORBIDDEN_USER_IDS", "").split(",")
+        if uid.strip()
+    }
+except ValueError:
+    logger.error("❌ Ошибка парсинга FORBIDDEN_USER_IDS.")
+    FORBIDDEN_USER_IDS = set()
+
 if not ALLOWED_USER_IDS:
     logger.warning("⚠️ ALLOWED_USER_IDS пуст — доступ будет закрыт для всех.")
 if not CHANNELS:
     logger.warning("⚠️ CHANNELS пуст — публикация никуда не пойдёт.")
 
-FORBIDDEN_USER_IDS = {
-    int(uid) for uid in os.getenv("FORBIDDEN_USER_IDS", "").split(",") if uid.strip()}
+logger.info(f"Загружены FORBIDDEN_USER_IDS: {FORBIDDEN_USER_IDS}")
+
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -81,6 +91,30 @@ class HikePublishState(StatesGroup):
     waiting_for_photos = State()
 
 
+# ====================== AUTO-DELETE ======================
+class AutoDeleteMiddleware(BaseMiddleware):
+    async def __call__(
+        self,
+        handler: Callable[[types.TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: types.TelegramObject,
+        data: Dict[str, Any],
+    ) -> Any:
+        # Удаляем только текстовые сообщения без фото от запрещённых пользователей
+        if isinstance(event, types.Message) and event.from_user:
+            if not event.photo and event.from_user.id in FORBIDDEN_USER_IDS:
+                try:
+                    await event.delete()
+                    return
+                except Exception:
+                    pass
+
+        return await handler(event, data)
+
+
+dp.message.outer_middleware(AutoDeleteMiddleware())
+
+
+# ====================== HELPERS ======================
 def create_google_calendar_link(
     title: str,
     start_date: str,
@@ -142,36 +176,8 @@ LOCATION_KEYBOARD = ReplyKeyboardMarkup(
     one_time_keyboard=True,
 )
 
-# Выводим в логи Render при старте, чтобы убедиться, что ID подтянулись
-logging.info(f"Загружены FORBIDDEN_USER_IDS: {FORBIDDEN_USER_IDS}")
 
-
-class AutoDeleteMiddleware(BaseMiddleware):
-    async def __call__(
-        self,
-        handler: Callable[[types.TelegramObject, Dict[str, Any]], Awaitable[Any]],
-        event: types.Message,
-        data: Dict[str, Any],
-    ) -> Any:
-        # Проверяем, что сообщение от реального пользователя и в нём нет фото
-        if isinstance(event, types.Message) and event.from_user:
-            if not event.photo and event.from_user.id in FORBIDDEN_USER_IDS:
-                try:
-                    await event.delete()
-                    logging.info(f"Удалено сообщение от {event.from_user.id}")
-                    return  # Останавливаем передачу сообщения другим хендлерам
-                except Exception as e:
-                    logging.error(
-                        f"Не удалось удалить сообщение от {event.from_user.id}: {type(e).__name__}: {e}"
-                    )
-
-        # Если сообщение разрешено — передаём его дальше по цепочке хендлеров
-        return await handler(event, data)
-
-
-# Подключаем middleware к диспетчеру
-dp.message.outer_middleware(AutoDeleteMiddleware())
-
+# ====================== COMMANDS ======================
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     await message.answer(
@@ -187,7 +193,7 @@ async def cmd_start(message: types.Message):
         ),
     )
 
-            
+
 @dp.message(Command("form"))
 async def cmd_form(message: types.Message, state: FSMContext):
     if message.from_user.id not in ALLOWED_USER_IDS:
@@ -333,13 +339,22 @@ async def cmd_testpublish(message: types.Message):
         results.append(report)
         await asyncio.sleep(0.25)
 
-    await message.answer("📋 <b>Проверка завершена</b>\n\n" + "\n".join(results), parse_mode="HTML")
+    await message.answer(
+        "📋 <b>Проверка завершена</b>\n\n" + "\n".join(results),
+        parse_mode="HTML",
+    )
 
 
+# ====================== PUBLICATION ======================
 async def send_post(chat_id: str, text: str, photo_file_id: Optional[str] = None) -> bool:
     try:
         if photo_file_id:
-            await bot.send_photo(chat_id=chat_id, photo=photo_file_id, caption=text, parse_mode="HTML")
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=photo_file_id,
+                caption=text,
+                parse_mode="HTML",
+            )
         else:
             await bot.send_message(
                 chat_id=chat_id,
@@ -370,8 +385,13 @@ async def handle_web_app(message: types.Message, state: FSMContext):
         await message.answer("❌ Текст пустой.")
         return
 
-    if len(raw_text) > 900:
-        raw_text = raw_text[:897] + "..."
+    # Полный текст для календаря (без обрезки)
+    full_text_for_calendar = re.sub(r"<[^>]+>", "", raw_text)
+
+    # Текст для Telegram (с лимитом подписи ~1024)
+    post_text = raw_text
+    if len(post_text) > 900:
+        post_text = post_text[:897] + "..."
 
     calendar_title = re.sub(r"<[^>]+>", "", raw_text.split("\n")[0])[:80].strip() or "Поход"
     start_date = payload.get("startDate") or date.today().isoformat()
@@ -390,14 +410,14 @@ async def handle_web_app(message: types.Message, state: FSMContext):
         "\n#veloclubcaravan"
     )
     cal_button = f'\n\n<a href="{safe_calendar_link}">📅 Добавить в Google Calendar</a>'
-    post_html = raw_text + footer + cal_button
+    post_html = post_text + footer + cal_button
 
     await state.update_data(
         post_html=post_html,
         hike_title=calendar_title,
         hike_start_date=start_date,
         hike_days=n_days,
-        hike_description=re.sub(r"<[^>]+>", "", raw_text)[:500],
+        hike_description=full_text_for_calendar,  # полный текст в календарь
     )
     await state.set_state(HikePublishState.waiting_for_photos)
 
@@ -469,6 +489,7 @@ async def handle_publish(message: types.Message, state: FSMContext):
     await state.clear()
 
 
+# ====================== WEBHOOK ======================
 async def on_startup(app: web.Application = None):
     try:
         await bot.set_my_commands(BOT_COMMANDS)
@@ -532,6 +553,10 @@ def main():
     app = create_app()
     logger.info(f"🚀 Запуск сервера на 0.0.0.0:{port}")
     web.run_app(app, host="0.0.0.0", port=port)
+
+
+if __name__ == "__main__":
+    main()
 
 
 if __name__ == "__main__":
