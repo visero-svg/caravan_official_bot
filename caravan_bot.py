@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import date, timedelta
 from typing import Any, Awaitable, Callable, Dict, Optional
 from urllib.parse import quote_plus
@@ -92,6 +93,10 @@ class HikePublishState(StatesGroup):
 
 
 # ====================== AUTO-DELETE ======================
+# user_id -> unix-time последнего разрешённого фото
+_last_allowed_photo: Dict[int, float] = {}
+PHOTO_LIMIT_SECONDS = 3600  # 1 час
+
 class AutoDeleteMiddleware(BaseMiddleware):
     async def __call__(
         self,
