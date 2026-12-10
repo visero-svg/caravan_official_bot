@@ -95,7 +95,7 @@ class HikePublishState(StatesGroup):
 # ====================== AUTO-DELETE ======================
 # user_id -> unix-time последнего разрешённого фото
 _last_allowed_photo: Dict[int, float] = {}
-PHOTO_LIMIT_SECONDS = 3600  # 1 час
+PHOTO_LIMIT_SECONDS = 36000  # 1 час
 
 class AutoDeleteMiddleware(BaseMiddleware):
     async def __call__(
