@@ -84,6 +84,11 @@ if not CHANNELS:
 
 logger.info(f"Загружены FORBIDDEN_USER_IDS: {FORBIDDEN_USER_IDS}")
 
+BLOCKED_USER_IDS = {
+    int(uid.strip())
+    for uid in os.getenv("BLOCKED_USER_IDS", "").split(",")
+    if uid.strip().isdigit()
+}
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -104,70 +109,19 @@ logger = logging.getLogger(__name__)
 
 
 def format_user(user: types.User) -> str:
-    """Вспомогательная функция для красивого вывода данных пользователя в логах"""
+    """Форматирует данные пользователя для логов"""
     username = f"@{user.username}" if user.username else "без юзернейма"
     return f"{user.full_name} ({username}, ID: {user.id})"
 
 
-MESSAGE_LIMIT_SECONDS = 600  # 24 часа (используем это имя везде)
+MESSAGE_LIMIT_SECONDS = 86400  # 24 часа
 
 
-class AutoDeleteMiddleware(BaseMiddleware):
-    def __init__(self, is_edit: bool = False):
-        self.is_edit = is_edit
-
-    async def __call__(
-        self,
-        handler: Callable[[types.TelegramObject, Dict[str, Any]], Awaitable[Any]],
-        event: types.TelegramObject,
-        data: Dict[str, Any],
-    ) -> Any:
-        if not isinstance(event, types.Message) or not event.from_user:
-            return await handler(event, data)
-
-        user = event.from_user
-        user_id = user.id
-
-        # Проверка пожизненного бана (если используете /ban и BANNED_USERS_KEY)
-        if await redis.sismember(BANNED_USERS_KEY, str(user_id)):
-            try:
-                await event.delete()
-                logger.info(f"🚫 [БАН] Удалено сообщение от {format_user(user)}")
-            except Exception as e:
-                logger.error(f"❌ Ошибка удаления (бан) для {user_id}: {e}")
-            return
-
-        if user_id in FORBIDDEN_USER_IDS:
-            # 1. Попытка отредактировать сообщение — удаляем сразу
-            if self.is_edit:
-                try:
-                    await event.delete()
-                    logger.info(f"✏️ [РЕДАКТИРОВАНИЕ] Удалено сообщение от {format_user(user)}")
-                except Exception as e:
-                    logger.error(f"❌ Ошибка удаления редактирования от {user_id}: {e}")
-                return
-
-            # 2. Новое сообщение — проверяем лимит в Redis
-            redis_key = f"msg_limit:{user_id}"
-            is_allowed = await redis.set(
-                redis_key, "1", ex=MESSAGE_LIMIT_SECONDS, nx=True
-            )
-
-            if not is_allowed:
-                ttl = await redis.ttl(redis_key)
-                try:
-                    await event.delete()
-                    logger.info(
-                        f"⏳ [ЛИМИТ] Удалено сообщение от {format_user(user)}. "
-                        f"Осталось ждать: {ttl} сек."
-                    )
-                except Exception as e:
-                    logger.error(f"❌ Ошибка удаления по лимиту от {user_id}: {e}")
-                return
-            else:
-                logger.info(f"✅ [ПРОПУЩЕНО] Разрешено сообщение от {format_user(user)}. Таймер на 24ч запущен.")
-
-        return await handler(event, data)
+BLOCKED_USER_IDS = {
+    int(uid.strip())
+    for uid in os.getenv("BLOCKED_USER_IDS", "").split(",")
+    if uid.strip().isdigit()
+}
 
 
 # Регистрируем для новых сообщений (с проверкой таймера)
@@ -175,6 +129,7 @@ dp.message.outer_middleware(AutoDeleteMiddleware(is_edit=False))
 
 # Регистрируем для редактирования (мгновенное удаление)
 dp.edited_message.outer_middleware(AutoDeleteMiddleware(is_edit=True))
+
 
 
 
