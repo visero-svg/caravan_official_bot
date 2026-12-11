@@ -7,6 +7,7 @@ import time
 from datetime import date, timedelta
 from typing import Any, Awaitable, Callable, Dict, Optional
 from urllib.parse import quote_plus
+from redis.asyncio import Redis
 
 import aiohttp
 from aiohttp import web
@@ -93,9 +94,8 @@ class HikePublishState(StatesGroup):
 
 
 # ====================== AUTO-DELETE ======================
-# user_id -> unix-time последнего разрешённого фото
-_last_allowed_photo: Dict[int, float] = {}
-PHOTO_LIMIT_SECONDS = 36000  # 1 час
+
+PHOTO_LIMIT_SECONDS = 86400
 
 class AutoDeleteMiddleware(BaseMiddleware):
     async def __call__(
@@ -104,19 +104,38 @@ class AutoDeleteMiddleware(BaseMiddleware):
         event: types.TelegramObject,
         data: Dict[str, Any],
     ) -> Any:
-        # Удаляем только текстовые сообщения без фото от запрещённых пользователей
-        if isinstance(event, types.Message) and event.from_user:
-            if not event.photo and event.from_user.id in FORBIDDEN_USER_IDS:
+        if not isinstance(event, types.Message) or not event.from_user:
+            return await handler(event, data)
+
+        user_id = event.from_user.id
+
+        if user_id in FORBIDDEN_USER_IDS:
+            # 1. Если это текстовое сообщение без фото — удаляем сразу
+            if not event.photo:
                 try:
                     await event.delete()
-                    return
                 except Exception:
                     pass
+                return
+
+            # 2. Если это фото — проверяем лимит в Redis
+            redis_key = f"photo_limit:{user_id}"
+            
+            # nx=True запишет ключ ТОЛЬКО если его ещё нет.
+            # ex=3600 автоматически удалит ключ через 1 час.
+            is_allowed = await redis.set(
+                redis_key, "1", ex=PHOTO_LIMIT_SECONDS, nx=True
+            )
+
+            if not is_allowed:
+                # Ключ уже есть (час ещё не прошёл) — удаляем лишнее фото
+                try:
+                    await event.delete()
+                except Exception:
+                    pass
+                return
 
         return await handler(event, data)
-
-
-dp.message.outer_middleware(AutoDeleteMiddleware())
 
 
 # ====================== HELPERS ======================
