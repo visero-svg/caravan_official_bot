@@ -92,6 +92,11 @@ dp = Dispatcher()
 class HikePublishState(StatesGroup):
     waiting_for_photos = State()
 
+redis_url = os.getenv("REDIS_URL")
+if not redis_url:
+    raise RuntimeError("Переменная окружения REDIS_URL не задана в настройках Render!")
+
+redis = Redis.from_url(redis_url, decode_responses=True)
 
 # ====================== AUTO-DELETE ======================
 
