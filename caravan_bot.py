@@ -37,6 +37,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+_raw_limit = os.getenv("MESSAGE_LIMIT_SECONDS", "86400").strip()
+MESSAGE_LIMIT_SECONDS = int(_raw_limit) if _raw_limit.isdigit() and int(_raw_limit) > 0 else 86400
 
 # ====================== CONFIG ======================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
