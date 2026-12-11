@@ -98,6 +98,9 @@ class HikePublishState(StatesGroup):
 PHOTO_LIMIT_SECONDS = 86400
 
 class AutoDeleteMiddleware(BaseMiddleware):
+    def __init__(self, is_edit: bool = False):
+        self.is_edit = is_edit
+
     async def __call__(
         self,
         handler: Callable[[types.TelegramObject, Dict[str, Any]], Awaitable[Any]],
@@ -110,25 +113,21 @@ class AutoDeleteMiddleware(BaseMiddleware):
         user_id = event.from_user.id
 
         if user_id in FORBIDDEN_USER_IDS:
-            # 1. Если это текстовое сообщение без фото — удаляем сразу
-            if not event.photo:
+            # 1. Если это попытка отредактировать сообщение — удаляем сразу
+            if self.is_edit:
                 try:
                     await event.delete()
                 except Exception:
                     pass
                 return
 
-            # 2. Если это фото — проверяем лимит в Redis
-            redis_key = f"photo_limit:{user_id}"
-            
-            # nx=True запишет ключ ТОЛЬКО если его ещё нет.
-            # ex=3600 автоматически удалит ключ через 1 час.
+            # 2. Если это новое сообщение — проверяем лимит в Redis
+            redis_key = f"msg_limit:{user_id}"
             is_allowed = await redis.set(
-                redis_key, "1", ex=PHOTO_LIMIT_SECONDS, nx=True
+                redis_key, "1", ex=MESSAGE_LIMIT_SECONDS, nx=True
             )
 
             if not is_allowed:
-                # Ключ уже есть (час ещё не прошёл) — удаляем лишнее фото
                 try:
                     await event.delete()
                 except Exception:
@@ -136,6 +135,13 @@ class AutoDeleteMiddleware(BaseMiddleware):
                 return
 
         return await handler(event, data)
+
+
+# Регистрируем для новых сообщений (с проверкой таймера)
+dp.message.outer_middleware(AutoDeleteMiddleware(is_edit=False))
+
+# Регистрируем для редактирования (мгновенное удаление)
+dp.edited_message.outer_middleware(AutoDeleteMiddleware(is_edit=True))
 
 
 # ====================== HELPERS ======================
