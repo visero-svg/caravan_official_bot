@@ -359,37 +359,51 @@ async def cmd_testpublish(message: types.Message):
         return
 
     if not CHANNELS:
-        await message.answer("⚠️ Список каналов пуст (CHANNELS).")
+        await message.answer("⚠️ Список чатов пуст (CHANNELS).")
         return
 
-    await message.answer("🔍 Проверяю права публикации в каналах...")
+    await message.answer("🔍 Проверяю права бота в чатах...")
     bot_me = await bot.get_me()
     results = []
 
     for ch in CHANNELS:
-        report = f"📢 <b>Канал</b>: <code>{ch}</code>\n"
+        report = f"📢 <b>Чат</b>: <code>{ch}</code>\n"
         try:
             chat = await bot.get_chat(ch)
-            report += f"✅ Чат: {chat.title or chat.username or '—'}\n"
+            report += f"✅ Название: {chat.title or chat.username or '—'} (тип: <code>{chat.type}</code>)\n"
             member = await bot.get_chat_member(chat.id, bot_me.id)
+
             if member.status == "administrator":
                 report += "✅ Бот — администратор\n"
-                can_post = getattr(member, "can_post_messages", False)
-                can_media = getattr(member, "can_send_media_messages", True)
                 can_delete = getattr(member, "can_delete_messages", False)
-                report += f" • Публиковать: {'✅' if can_post else '❌'}\n"
-                report += f" • Медиа: {'✅' if can_media else '❌'}\n"
-                report += f" • Удалять: {'✅' if can_delete else '⚠️'}\n"
-                if can_post:
+                report += f" • Право на удаление (API): {'✅' if can_delete else '❌'}\n"
+
+                if chat.type == "channel":
+                    can_post = getattr(member, "can_post_messages", False)
+                    report += f" • Публиковать посты: {'✅' if can_post else '❌'}\n"
+                    can_send = can_post
+                else:
+                    if chat.type == "supergroup" and can_delete:
+                        report += " • Удаление чужих сообщений: ✅ Доступно (супергруппа)\n"
+                    elif chat.type == "group":
+                        report += " • Удаление чужих сообщений: ❌ Недоступно (обычная группа, нужна супергруппа)\n"
+                    else:
+                        report += " • Удаление чужих сообщений: ❌ Нет права can_delete_messages\n"
+                    can_send = True
+
+                if can_send:
                     test_msg = await bot.send_message(chat.id, "🧪 Тест прав бота", parse_mode="HTML")
-                    await test_msg.delete()
-                    report += "✅ Тест отправка + удаление — ОК!\n"
+                    if can_delete:
+                        await test_msg.delete()
+                        report += "✅ Тест отправка + удаление — ОК!\n"
+                    else:
+                        report += "⚠️ Сообщение отправлено, но удалить его бот не смог (нет прав).\n"
             else:
                 report += f"❌ Статус: {member.status} (не админ)\n"
         except Exception as e:
             err = str(e).lower()
             if "not found" in err or "forbidden" in err:
-                report += "❌ Бот не добавлен в канал или указан неверный ID/username\n"
+                report += "❌ Бот не добавлен в чат или указан неверный ID\n"
             else:
                 report += f"❌ Ошибка API: {str(e)[:120]}\n"
         results.append(report)
@@ -399,7 +413,6 @@ async def cmd_testpublish(message: types.Message):
         "📋 <b>Проверка завершена</b>\n\n" + "\n".join(results),
         parse_mode="HTML",
     )
-
 
 # ====================== PUBLICATION ======================
 async def send_post(chat_id: str, text: str, photo_file_id: Optional[str] = None) -> bool:
