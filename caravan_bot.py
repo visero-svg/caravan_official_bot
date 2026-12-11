@@ -100,7 +100,17 @@ redis = Redis.from_url(redis_url, decode_responses=True)
 
 # ====================== AUTO-DELETE ======================
 
-PHOTO_LIMIT_SECONDS = 86400
+logger = logging.getLogger(__name__)
+
+
+def format_user(user: types.User) -> str:
+    """Вспомогательная функция для красивого вывода данных пользователя в логах"""
+    username = f"@{user.username}" if user.username else "без юзернейма"
+    return f"{user.full_name} ({username}, ID: {user.id})"
+
+
+MESSAGE_LIMIT_SECONDS = 600  # 24 часа (используем это имя везде)
+
 
 class AutoDeleteMiddleware(BaseMiddleware):
     def __init__(self, is_edit: bool = False):
@@ -115,29 +125,47 @@ class AutoDeleteMiddleware(BaseMiddleware):
         if not isinstance(event, types.Message) or not event.from_user:
             return await handler(event, data)
 
-        user_id = event.from_user.id
+        user = event.from_user
+        user_id = user.id
+
+        # Проверка пожизненного бана (если используете /ban и BANNED_USERS_KEY)
+        if await redis.sismember(BANNED_USERS_KEY, str(user_id)):
+            try:
+                await event.delete()
+                logger.info(f"🚫 [БАН] Удалено сообщение от {format_user(user)}")
+            except Exception as e:
+                logger.error(f"❌ Ошибка удаления (бан) для {user_id}: {e}")
+            return
 
         if user_id in FORBIDDEN_USER_IDS:
-            # 1. Если это попытка отредактировать сообщение — удаляем сразу
+            # 1. Попытка отредактировать сообщение — удаляем сразу
             if self.is_edit:
                 try:
                     await event.delete()
-                except Exception:
-                    pass
+                    logger.info(f"✏️ [РЕДАКТИРОВАНИЕ] Удалено сообщение от {format_user(user)}")
+                except Exception as e:
+                    logger.error(f"❌ Ошибка удаления редактирования от {user_id}: {e}")
                 return
 
-            # 2. Если это новое сообщение — проверяем лимит в Redis
+            # 2. Новое сообщение — проверяем лимит в Redis
             redis_key = f"msg_limit:{user_id}"
             is_allowed = await redis.set(
                 redis_key, "1", ex=MESSAGE_LIMIT_SECONDS, nx=True
             )
 
             if not is_allowed:
+                ttl = await redis.ttl(redis_key)
                 try:
                     await event.delete()
-                except Exception:
-                    pass
+                    logger.info(
+                        f"⏳ [ЛИМИТ] Удалено сообщение от {format_user(user)}. "
+                        f"Осталось ждать: {ttl} сек."
+                    )
+                except Exception as e:
+                    logger.error(f"❌ Ошибка удаления по лимиту от {user_id}: {e}")
                 return
+            else:
+                logger.info(f"✅ [ПРОПУЩЕНО] Разрешено сообщение от {format_user(user)}. Таймер на 24ч запущен.")
 
         return await handler(event, data)
 
@@ -147,6 +175,7 @@ dp.message.outer_middleware(AutoDeleteMiddleware(is_edit=False))
 
 # Регистрируем для редактирования (мгновенное удаление)
 dp.edited_message.outer_middleware(AutoDeleteMiddleware(is_edit=True))
+
 
 
 # ====================== HELPERS ======================
