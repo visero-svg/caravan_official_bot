@@ -3,14 +3,13 @@ import json
 import logging
 import os
 import re
-import time
 from datetime import date, timedelta
 from typing import Any, Awaitable, Callable, Dict, Optional
 from urllib.parse import quote_plus
-from redis.asyncio import Redis
 
 import aiohttp
 from aiohttp import web
+from redis.asyncio import Redis
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
 from aiogram.filters import Command
@@ -20,8 +19,6 @@ from aiogram.types import (
     BotCommand,
     BufferedInputFile,
     ForceReply,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
@@ -79,18 +76,18 @@ except ValueError:
     logger.error("❌ Ошибка парсинга FORBIDDEN_USER_IDS.")
     FORBIDDEN_USER_IDS = set()
 
+BLOCKED_USER_IDS = {
+    int(uid.strip())
+    for uid in os.getenv("BLOCKED_USER_IDS", "").split(",")
+    if uid.strip().isdigit()
+}
+
 if not ALLOWED_USER_IDS:
     logger.warning("⚠️ ALLOWED_USER_IDS пуст — доступ будет закрыт для всех.")
 if not CHANNELS:
     logger.warning("⚠️ CHANNELS пуст — публикация никуда не пойдёт.")
 
 logger.info(f"Загружены FORBIDDEN_USER_IDS: {FORBIDDEN_USER_IDS}")
-
-BLOCKED_USER_IDS = {
-    int(uid.strip())
-    for uid in os.getenv("BLOCKED_USER_IDS", "").split(",")
-    if uid.strip().isdigit()
-}
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -99,15 +96,46 @@ dp = Dispatcher()
 class HikePublishState(StatesGroup):
     waiting_for_photos = State()
 
+
 redis_url = os.getenv("REDIS_URL")
 if not redis_url:
     raise RuntimeError("Переменная окружения REDIS_URL не задана в настройках Render!")
 
 redis = Redis.from_url(redis_url, decode_responses=True)
 
-# ====================== AUTO-DELETE ======================
 
-# 1. Сначала объявляем сам класс
+# ====================== HELPERS ======================
+def format_user(user: types.User) -> str:
+    name = user.full_name or "—"
+    uname = f"@{user.username}" if user.username else "без username"
+    return f"{name} ({uname}, id={user.id})"
+
+
+# ====================== REPLY-КЛАВИАТУРА ======================
+BTN_FORM = "Открыть форму 🚀"
+BTN_WEATHER = "Погода 🌤"
+BTN_CALENDAR = "Календарь 📅"
+
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text=BTN_FORM, web_app=WebAppInfo(url=WEB_APP_URL))],
+        [
+            KeyboardButton(text=BTN_WEATHER),
+            KeyboardButton(text=BTN_CALENDAR),
+        ],
+    ],
+    resize_keyboard=True,
+    is_persistent=True,
+)
+
+LOCATION_KEYBOARD = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text="Отправить местоположение 📍", request_location=True)]],
+    resize_keyboard=True,
+    one_time_keyboard=True,
+)
+
+
+# ====================== AUTO-DELETE ======================
 class AutoDeleteMiddleware(BaseMiddleware):
     def __init__(self, is_edit: bool = False):
         self.is_edit = is_edit
@@ -124,7 +152,6 @@ class AutoDeleteMiddleware(BaseMiddleware):
         user = event.from_user
         user_id = user.id
 
-        # Полное удаление любых сообщений из BLOCKED_USER_IDS
         if user_id in BLOCKED_USER_IDS:
             try:
                 await event.delete()
@@ -133,7 +160,6 @@ class AutoDeleteMiddleware(BaseMiddleware):
                 logger.error(f"❌ Ошибка при полном удалении от {user_id}: {e}")
             return
 
-        # Лимит 1 сообщение в 24 часа для FORBIDDEN_USER_IDS
         if user_id in FORBIDDEN_USER_IDS:
             if self.is_edit:
                 try:
@@ -160,17 +186,18 @@ class AutoDeleteMiddleware(BaseMiddleware):
                     logger.error(f"❌ Ошибка удаления по лимиту от {user_id}: {e}")
                 return
             else:
-                logger.info(f"✅ [ПРОПУЩЕНО] Разрешено сообщение от {format_user(user)}. Таймер на 24ч запущен.")
+                logger.info(
+                    f"✅ [ПРОПУЩЕНО] Разрешено сообщение от {format_user(user)}. "
+                    f"Таймер на {MESSAGE_LIMIT_SECONDS}с запущен."
+                )
 
         return await handler(event, data)
 
 
-# 2. И только ПОСЛЕ класса регистрируем его в диспетчере (убедитесь, что старые дубли этих строк выше удалены)
 dp.message.outer_middleware(AutoDeleteMiddleware(is_edit=False))
 dp.edited_message.outer_middleware(AutoDeleteMiddleware(is_edit=True))
 
 
-# ====================== HELPERS ======================
 def create_google_calendar_link(
     title: str,
     start_date: str,
@@ -226,54 +253,17 @@ WEATHER_CODES = {
     95: "Гроза ⛈", 96: "Гроза с градом ⛈", 99: "Гроза с сильным градом ⛈",
 }
 
-LOCATION_KEYBOARD = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text="Отправить местоположение 📍", request_location=True)]],
-    resize_keyboard=True,
-    one_time_keyboard=True,
-)
 
-
-# ====================== COMMANDS ======================
-@dp.message(Command("start"))
-async def cmd_start(message: types.Message):
+# ====================== ОБЩАЯ ЛОГИКА ПОГОДЫ / КАЛЕНДАРЯ ======================
+async def send_weather_request(message: types.Message):
     await message.answer(
-        "👋 Привет! Я бот для публикации походов.\n\n"
-        "Нажми кнопку ниже или используй /form",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[
-                InlineKeyboardButton(
-                    text="Открыть форму 🚀",
-                    web_app=WebAppInfo(url=WEB_APP_URL),
-                )
-            ]]
-        ),
+        "Отправьте ваше местоположение, чтобы получить прогноз погоды на 5 дней.",
+        reply_markup=LOCATION_KEYBOARD,
     )
 
 
-@dp.message(Command("form"))
-async def cmd_form(message: types.Message, state: FSMContext):
-    if message.from_user.id not in ALLOWED_USER_IDS:
-        await message.answer("❌ Доступ запрещён.")
-        return
-
-    await state.clear()
-    await message.answer(
-        "Нажмите кнопку ниже для открытия формы.",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=[[
-                KeyboardButton(
-                    text="Открыть форму 🚀",
-                    web_app=WebAppInfo(url=WEB_APP_URL),
-                )
-            ]],
-            resize_keyboard=True,
-        ),
-    )
-
-
-@dp.message(Command("calendar"))
-async def cmd_calendar(message: types.Message):
-    await message.answer("Формирую календарь, подождите...")
+async def send_calendar_file(message: types.Message):
+    await message.answer("Формирую календарь, подождите...", reply_markup=MAIN_KEYBOARD)
 
     file_bytes = await get_calendar_file()
     if not file_bytes:
@@ -285,17 +275,45 @@ async def cmd_calendar(message: types.Message):
         await message.answer_document(
             document,
             caption="Календарь походов (актуальная версия)",
+            reply_markup=MAIN_KEYBOARD,
         )
     else:
-        await message.answer("❌ Не удалось получить календарь.")
+        await message.answer("❌ Не удалось получить календарь.", reply_markup=MAIN_KEYBOARD)
+
+
+# ====================== COMMANDS ======================
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    await message.answer(
+        "👋 Привет! Я бот для публикации походов.\n\n"
+        "Используйте кнопки ниже:",
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+
+@dp.message(Command("form"))
+async def cmd_form(message: types.Message, state: FSMContext):
+    if message.from_user.id not in ALLOWED_USER_IDS:
+        await message.answer("❌ Доступ запрещён.", reply_markup=MAIN_KEYBOARD)
+        return
+
+    await state.clear()
+    await message.answer(
+        "Нажмите кнопку «Открыть форму 🚀» на клавиатуре ниже.",
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+
+@dp.message(Command("calendar"))
+@dp.message(F.text == BTN_CALENDAR)
+async def cmd_calendar(message: types.Message):
+    await send_calendar_file(message)
 
 
 @dp.message(Command("weather"))
+@dp.message(F.text == BTN_WEATHER)
 async def cmd_weather(message: types.Message):
-    await message.answer(
-        "Отправьте ваше местоположение, чтобы получить прогноз погоды на 5 дней.",
-        reply_markup=LOCATION_KEYBOARD,
-    )
+    await send_weather_request(message)
 
 
 @dp.message(F.location)
@@ -317,12 +335,18 @@ async def handle_location(message: types.Message):
             timeout = aiohttp.ClientTimeout(total=10)
             async with session.get(url, timeout=timeout) as resp:
                 if resp.status != 200:
-                    await message.answer("❌ Не удалось получить данные о погоде.")
+                    await message.answer(
+                        "❌ Не удалось получить данные о погоде.",
+                        reply_markup=MAIN_KEYBOARD,
+                    )
                     return
                 data = await resp.json()
         except Exception as e:
             logger.error(f"Ошибка запроса погоды: {e}")
-            await message.answer("❌ Произошла ошибка при подключении к сервису погоды.")
+            await message.answer(
+                "❌ Произошла ошибка при подключении к сервису погоды.",
+                reply_markup=MAIN_KEYBOARD,
+            )
             return
 
     current = data["current"]
@@ -349,17 +373,21 @@ async def handle_location(message: types.Message):
             f"(вероятность {daily['precipitation_probability_max'][i]}%)\n\n"
         )
 
-    await message.answer(weather_text, parse_mode="HTML", reply_markup=ReplyKeyboardRemove())
+    await message.answer(
+        weather_text,
+        parse_mode="HTML",
+        reply_markup=MAIN_KEYBOARD,
+    )
 
 
 @dp.message(Command("testpublish"))
 async def cmd_testpublish(message: types.Message):
     if message.from_user.id not in ALLOWED_USER_IDS:
-        await message.answer("❌ Доступ запрещён.")
+        await message.answer("❌ Доступ запрещён.", reply_markup=MAIN_KEYBOARD)
         return
 
     if not CHANNELS:
-        await message.answer("⚠️ Список чатов пуст (CHANNELS).")
+        await message.answer("⚠️ Список чатов пуст (CHANNELS).", reply_markup=MAIN_KEYBOARD)
         return
 
     await message.answer("🔍 Проверяю права бота в чатах...")
@@ -412,7 +440,9 @@ async def cmd_testpublish(message: types.Message):
     await message.answer(
         "📋 <b>Проверка завершена</b>\n\n" + "\n".join(results),
         parse_mode="HTML",
+        reply_markup=MAIN_KEYBOARD,
     )
+
 
 # ====================== PUBLICATION ======================
 async def send_post(chat_id: str, text: str, photo_file_id: Optional[str] = None) -> bool:
@@ -440,24 +470,22 @@ async def send_post(chat_id: str, text: str, photo_file_id: Optional[str] = None
 @dp.message(F.web_app_data)
 async def handle_web_app(message: types.Message, state: FSMContext):
     if message.from_user.id not in ALLOWED_USER_IDS:
-        await message.answer("❌ Доступ запрещён.")
+        await message.answer("❌ Доступ запрещён.", reply_markup=MAIN_KEYBOARD)
         return
 
     try:
         payload = json.loads(message.web_app_data.data)
     except (json.JSONDecodeError, TypeError, ValueError):
-        await message.answer("❌ Ошибка данных формы.")
+        await message.answer("❌ Ошибка данных формы.", reply_markup=MAIN_KEYBOARD)
         return
 
     raw_text = (payload.get("text") or "").strip()
     if not raw_text:
-        await message.answer("❌ Текст пустой.")
+        await message.answer("❌ Текст пустой.", reply_markup=MAIN_KEYBOARD)
         return
 
-    # Полный текст для календаря (без обрезки)
     full_text_for_calendar = re.sub(r"<[^>]+>", "", raw_text)
 
-    # Текст для Telegram (с лимитом подписи ~1024)
     post_text = raw_text
     if len(post_text) > 900:
         post_text = post_text[:897] + "..."
@@ -486,7 +514,7 @@ async def handle_web_app(message: types.Message, state: FSMContext):
         hike_title=calendar_title,
         hike_start_date=start_date,
         hike_days=n_days,
-        hike_description=full_text_for_calendar,  # полный текст в календарь
+        hike_description=full_text_for_calendar,
     )
     await state.set_state(HikePublishState.waiting_for_photos)
 
@@ -508,21 +536,27 @@ async def handle_web_app(message: types.Message, state: FSMContext):
 @dp.message(HikePublishState.waiting_for_photos)
 async def handle_publish(message: types.Message, state: FSMContext):
     if message.from_user.id not in ALLOWED_USER_IDS:
-        await message.answer("❌ Доступ запрещён.")
+        await message.answer("❌ Доступ запрещён.", reply_markup=MAIN_KEYBOARD)
         await state.clear()
         return
 
     data = await state.get_data()
     post_html = data.get("post_html")
     if not post_html:
-        await message.answer("❌ Данные поста потеряны. Откройте форму заново через /form")
+        await message.answer(
+            "❌ Данные поста потеряны. Откройте форму заново.",
+            reply_markup=MAIN_KEYBOARD,
+        )
         await state.clear()
         return
 
     photo_file_id = message.photo[-1].file_id if message.photo else None
 
     if not CHANNELS:
-        await message.answer("⚠️ Список каналов пуст. Публикация невозможна.")
+        await message.answer(
+            "⚠️ Список каналов пуст. Публикация невозможна.",
+            reply_markup=MAIN_KEYBOARD,
+        )
         await state.clear()
         return
 
@@ -554,7 +588,7 @@ async def handle_publish(message: types.Message, state: FSMContext):
     if fail_count:
         status += f"\n⚠️ Ошибок: {fail_count}"
 
-    await message.answer(status, reply_markup=ReplyKeyboardRemove())
+    await message.answer(status, reply_markup=MAIN_KEYBOARD)
     await state.clear()
 
 
@@ -583,8 +617,9 @@ async def on_shutdown(app: web.Application = None):
     logger.info("🛑 Останавливаем бота...")
     try:
         await bot.session.close()
+        await redis.aclose()
     except Exception as e:
-        logger.error(f"Ошибка при закрытии сессии: {e}")
+        logger.error(f"Ошибка при закрытии: {e}")
 
 
 async def telegram_webhook_handler(request: web.Request) -> web.Response:
@@ -622,10 +657,6 @@ def main():
     app = create_app()
     logger.info(f"🚀 Запуск сервера на 0.0.0.0:{port}")
     web.run_app(app, host="0.0.0.0", port=port)
-
-
-if __name__ == "__main__":
-    main()
 
 
 if __name__ == "__main__":
