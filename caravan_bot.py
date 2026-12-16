@@ -46,7 +46,7 @@ if not BOT_TOKEN:
     raise ValueError("❌ Критическая ошибка: переменная окружения BOT_TOKEN не найдена!")
 
 DEFAULT_WEB_APP_URL = (
-    "https://" + "visero-svg.github.io" + "/caravan_official_bot/Caravan_Hikes.html"
+    "https://visero-svg.github/caravan_official_bot/Caravan_Hikes.html"
 )
 WEB_APP_URL = os.getenv("WEB_APP_URL", DEFAULT_WEB_APP_URL)
 
