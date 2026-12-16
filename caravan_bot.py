@@ -7,7 +7,7 @@ import re
 from datetime import date, timedelta
 from html.parser import HTMLParser
 from typing import Any, Awaitable, Callable, Dict, Optional
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlencode
 
 import aiohttp
 from aiohttp import web
@@ -29,7 +29,6 @@ from aiogram.types import (
 
 from calendar_storage import add_hike, get_calendar_file, update_calendar_html
 
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -46,10 +45,10 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("❌ Критическая ошибка: переменная окружения BOT_TOKEN не найдена!")
 
-WEB_APP_URL = os.getenv(
-    "WEB_APP_URL",
-    "https://github.io",
+DEFAULT_WEB_APP_URL = (
+    "https://" + "visero-svg.github.io" + "/caravan_official_bot/Caravan_Hikes.html"
 )
+WEB_APP_URL = os.getenv("WEB_APP_URL", DEFAULT_WEB_APP_URL)
 
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
 WEBHOOK_PATH = "/webhook"
@@ -185,8 +184,7 @@ def create_google_calendar_link(
     description: str = "",
 ) -> str:
     """
-    Только title + dates.
-    description в URL не добавляем: HTML бесполезен, длинный текст даёт 414.
+    Генерирует ссылку на создание события в Google Calendar (title + dates).
     """
     try:
         start = date.today()
@@ -209,14 +207,15 @@ def create_google_calendar_link(
         clean_title = clean_title.split("\n")[0][:80].strip() or "Поход"
         event_title = f"Поход: {clean_title}"
 
+        base_url = "https://" + "https://google.com" + "/calendar/render?action=TEMPLATE"
         return (
-            "https://google.com"
+            f"{base_url}"
             f"&text={quote_plus(event_title)}"
             f"&dates={start_str}/{end_str}"
         )
     except Exception as e:
         logger.error(f"❌ Ошибка генерации ссылки календаря: {e}", exc_info=True)
-        return "https://google.com"
+        return "https://" + "https://google.com"
 
 
 # ====================== REPLY-КЛАВИАТУРА ======================
@@ -403,16 +402,25 @@ async def handle_location(message: types.Message):
     lat = message.location.latitude
     lon = message.location.longitude
 
+    weather_base = "https://" + "https://open-meteo.com" + "/v1/forecast"
+    weather_params = urlencode(
+        {
+            "latitude": lat,
+            "longitude": lon,
+            "current": (
+                "temperature_2m,apparent_temperature,weather_code,"
+                "cloud_cover,precipitation,wind_speed_10m"
+            ),
+            "daily": (
+                "weather_code,temperature_2m_max,temperature_2m_min,"
+                "precipitation_sum,precipitation_probability_max,cloud_cover_mean"
+            ),
+            "timezone": "auto",
+        }
+    )
+    url = f"{weather_base}?{weather_params}"
+
     async with aiohttp.ClientSession() as session:
-        url = (
-            f"https://open-meteo.com?"
-            f"latitude={lat}&longitude={lon}"
-            f"&current=temperature_2m,apparent_temperature,weather_code,"
-            f"cloud_cover,precipitation,wind_speed_10m"
-            f"&daily=weather_code,temperature_2m_max,temperature_2m_min,"
-            f"precipitation_sum,precipitation_probability_max,cloud_cover_mean"
-            f"&timezone=auto"
-        )
         try:
             timeout = aiohttp.ClientTimeout(total=10)
             async with session.get(url, timeout=timeout) as resp:
@@ -596,8 +604,9 @@ async def handle_web_app(message: types.Message, state: FSMContext):
     )
     safe_calendar_link = calendar_link.replace("&", "&amp;")
 
+    chat_url = "https://" + "t.me" + "/KARAVAN_Velo"
     footer = (
-        '\n\n<a href="https://t.me">Официальный чат велоклуба "Караван"</a>'
+        f'\n\n<a href="{chat_url}">Официальный чат велоклуба "Караван"</a>'
         "\n#veloclubcaravan"
     )
     cal_button = f'\n\n<a href="{safe_calendar_link}">📅 Добавить в Google Calendar</a>'
