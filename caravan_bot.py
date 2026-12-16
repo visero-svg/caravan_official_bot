@@ -207,7 +207,7 @@ def create_google_calendar_link(
         clean_title = clean_title.split("\n")[0][:80].strip() or "Поход"
         event_title = f"Поход: {clean_title}"
 
-        base_url = "https://" + "https://google.com" + "/calendar/render?action=TEMPLATE"
+        base_url = "https://google.com/calendar/render?action=TEMPLATE"
         return (
             f"{base_url}"
             f"&text={quote_plus(event_title)}"
