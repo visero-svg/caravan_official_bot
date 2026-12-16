@@ -21,7 +21,6 @@ from aiogram.types import (
     ForceReply,
     KeyboardButton,
     ReplyKeyboardMarkup,
-    ReplyKeyboardRemove,
     WebAppInfo,
 )
 
@@ -35,7 +34,9 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 _raw_limit = os.getenv("MESSAGE_LIMIT_SECONDS", "86400").strip()
-MESSAGE_LIMIT_SECONDS = int(_raw_limit) if _raw_limit.isdigit() and int(_raw_limit) > 0 else 86400
+MESSAGE_LIMIT_SECONDS = (
+    int(_raw_limit) if _raw_limit.isdigit() and int(_raw_limit) > 0 else 86400
+)
 
 # ====================== CONFIG ======================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -111,6 +112,68 @@ def format_user(user: types.User) -> str:
     return f"{name} ({uname}, id={user.id})"
 
 
+def strip_html(text: str) -> str:
+    """Убирает HTML-теги."""
+    return re.sub(r"<[^>]+>", "", text or "")
+
+
+def truncate_html_safe(html: str, max_len: int) -> str:
+    """
+    Обрезает HTML до max_len символов, не разрывая тег посередине.
+    """
+    if len(html) <= max_len:
+        return html
+
+    cut = html[: max_len - 3]
+    last_lt = cut.rfind("<")
+    last_gt = cut.rfind(">")
+    if last_lt > last_gt:
+        cut = cut[:last_lt]
+
+    return cut.rstrip() + "..."
+
+
+def create_google_calendar_link(
+    title: str,
+    start_date: str,
+    n_days: int,
+    description: str = "",
+) -> str:
+    """
+    Только title + dates.
+    description в URL не добавляем: HTML бесполезен, длинный текст даёт 414.
+    """
+    try:
+        start = date.today()
+        if start_date and str(start_date).strip():
+            try:
+                start = date.fromisoformat(str(start_date).strip())
+            except ValueError:
+                logger.warning(f"⚠️ Неверный формат даты: {start_date}")
+
+        try:
+            n_days = max(1, int(n_days) if str(n_days).strip() else 1)
+        except (ValueError, TypeError):
+            n_days = 1
+
+        end = start + timedelta(days=n_days)
+        start_str = start.strftime("%Y%m%d")
+        end_str = end.strftime("%Y%m%d")
+
+        clean_title = strip_html(title)
+        clean_title = clean_title.split("\n")[0][:80].strip() or "Поход"
+        event_title = f"Поход: {clean_title}"
+
+        return (
+            "https://www.google.com/calendar/render?action=TEMPLATE"
+            f"&text={quote_plus(event_title)}"
+            f"&dates={start_str}/{end_str}"
+        )
+    except Exception as e:
+        logger.error(f"❌ Ошибка генерации ссылки календаря: {e}", exc_info=True)
+        return "https://calendar.google.com"
+
+
 # ====================== REPLY-КЛАВИАТУРА ======================
 BTN_FORM = "Открыть форму 🚀"
 BTN_WEATHER = "Погода 🌤"
@@ -164,7 +227,9 @@ class AutoDeleteMiddleware(BaseMiddleware):
             if self.is_edit:
                 try:
                     await event.delete()
-                    logger.info(f"✏️ [РЕДАКТИРОВАНИЕ] Удалено сообщение от {format_user(user)}")
+                    logger.info(
+                        f"✏️ [РЕДАКТИРОВАНИЕ] Удалено сообщение от {format_user(user)}"
+                    )
                 except Exception as e:
                     logger.error(f"❌ Ошибка удаления редактирования от {user_id}: {e}")
                 return
@@ -185,54 +250,17 @@ class AutoDeleteMiddleware(BaseMiddleware):
                 except Exception as e:
                     logger.error(f"❌ Ошибка удаления по лимиту от {user_id}: {e}")
                 return
-            else:
-                logger.info(
-                    f"✅ [ПРОПУЩЕНО] Разрешено сообщение от {format_user(user)}. "
-                    f"Таймер на {MESSAGE_LIMIT_SECONDS}с запущен."
-                )
+
+            logger.info(
+                f"✅ [ПРОПУЩЕНО] Разрешено сообщение от {format_user(user)}. "
+                f"Таймер на {MESSAGE_LIMIT_SECONDS}с запущен."
+            )
 
         return await handler(event, data)
 
 
 dp.message.outer_middleware(AutoDeleteMiddleware(is_edit=False))
 dp.edited_message.outer_middleware(AutoDeleteMiddleware(is_edit=True))
-
-
-def create_google_calendar_link(
-    title: str,
-    start_date: str,
-    n_days: int,
-    description: str = "",
-) -> str:
-    try:
-        start = date.today()
-        if start_date and str(start_date).strip():
-            try:
-                start = date.fromisoformat(str(start_date).strip())
-            except ValueError:
-                logger.warning(f"⚠️ Неверный формат даты: {start_date}")
-
-        try:
-            n_days = max(1, int(n_days) if str(n_days).strip() else 1)
-        except (ValueError, TypeError):
-            n_days = 1
-
-        end = start + timedelta(days=n_days)
-        start_str = start.strftime("%Y%m%d")
-        end_str = end.strftime("%Y%m%d")
-
-        clean_title = re.sub(r"<[^>]+>", "", title or "")
-        clean_title = clean_title.split("\n")[0][:100].strip() or "Поход"
-        event_title = f"Поход: {clean_title}"
-
-        return (
-            f"https://www.google.com/calendar/render?action=TEMPLATE"
-            f"&text={quote_plus(event_title)}"
-            f"&dates={start_str}/{end_str}"
-        )
-    except Exception as e:
-        logger.error(f"❌ Ошибка генерации ссылки календаря: {e}", exc_info=True)
-        return "https://calendar.google.com"
 
 
 BOT_COMMANDS = [
@@ -256,6 +284,14 @@ WEATHER_CODES = {
 
 # ====================== ОБЩАЯ ЛОГИКА ПОГОДЫ / КАЛЕНДАРЯ ======================
 async def send_weather_request(message: types.Message):
+    if message.chat.type != "private":
+        await message.answer(
+            "📍 Запрос геолокации доступен только в личном чате с ботом.\n"
+            "Напишите боту в личку и нажмите «Погода 🌤».",
+            reply_markup=MAIN_KEYBOARD,
+        )
+        return
+
     await message.answer(
         "Отправьте ваше местоположение, чтобы получить прогноз погоды на 5 дней.",
         reply_markup=LOCATION_KEYBOARD,
@@ -278,7 +314,10 @@ async def send_calendar_file(message: types.Message):
             reply_markup=MAIN_KEYBOARD,
         )
     else:
-        await message.answer("❌ Не удалось получить календарь.", reply_markup=MAIN_KEYBOARD)
+        await message.answer(
+            "❌ Не удалось получить календарь.",
+            reply_markup=MAIN_KEYBOARD,
+        )
 
 
 # ====================== COMMANDS ======================
@@ -387,7 +426,10 @@ async def cmd_testpublish(message: types.Message):
         return
 
     if not CHANNELS:
-        await message.answer("⚠️ Список чатов пуст (CHANNELS).", reply_markup=MAIN_KEYBOARD)
+        await message.answer(
+            "⚠️ Список чатов пуст (CHANNELS).",
+            reply_markup=MAIN_KEYBOARD,
+        )
         return
 
     await message.answer("🔍 Проверяю права бота в чатах...")
@@ -398,7 +440,10 @@ async def cmd_testpublish(message: types.Message):
         report = f"📢 <b>Чат</b>: <code>{ch}</code>\n"
         try:
             chat = await bot.get_chat(ch)
-            report += f"✅ Название: {chat.title or chat.username or '—'} (тип: <code>{chat.type}</code>)\n"
+            report += (
+                f"✅ Название: {chat.title or chat.username or '—'} "
+                f"(тип: <code>{chat.type}</code>)\n"
+            )
             member = await bot.get_chat_member(chat.id, bot_me.id)
 
             if member.status == "administrator":
@@ -414,18 +459,25 @@ async def cmd_testpublish(message: types.Message):
                     if chat.type == "supergroup" and can_delete:
                         report += " • Удаление чужих сообщений: ✅ Доступно (супергруппа)\n"
                     elif chat.type == "group":
-                        report += " • Удаление чужих сообщений: ❌ Недоступно (обычная группа, нужна супергруппа)\n"
+                        report += (
+                            " • Удаление чужих сообщений: ❌ Недоступно "
+                            "(обычная группа, нужна супергруппа)\n"
+                        )
                     else:
                         report += " • Удаление чужих сообщений: ❌ Нет права can_delete_messages\n"
                     can_send = True
 
                 if can_send:
-                    test_msg = await bot.send_message(chat.id, "🧪 Тест прав бота", parse_mode="HTML")
+                    test_msg = await bot.send_message(
+                        chat.id, "🧪 Тест прав бота", parse_mode="HTML"
+                    )
                     if can_delete:
                         await test_msg.delete()
                         report += "✅ Тест отправка + удаление — ОК!\n"
                     else:
-                        report += "⚠️ Сообщение отправлено, но удалить его бот не смог (нет прав).\n"
+                        report += (
+                            "⚠️ Сообщение отправлено, но удалить его бот не смог (нет прав).\n"
+                        )
             else:
                 report += f"❌ Статус: {member.status} (не админ)\n"
         except Exception as e:
@@ -445,7 +497,11 @@ async def cmd_testpublish(message: types.Message):
 
 
 # ====================== PUBLICATION ======================
-async def send_post(chat_id: str, text: str, photo_file_id: Optional[str] = None) -> bool:
+async def send_post(
+    chat_id: str,
+    text: str,
+    photo_file_id: Optional[str] = None,
+) -> bool:
     try:
         if photo_file_id:
             await bot.send_photo(
@@ -484,13 +540,10 @@ async def handle_web_app(message: types.Message, state: FSMContext):
         await message.answer("❌ Текст пустой.", reply_markup=MAIN_KEYBOARD)
         return
 
-    full_text_for_calendar = re.sub(r"<[^>]+>", "", raw_text)
+    # Полный plain-text для истории календаря (без обрезки)
+    full_text_for_calendar = strip_html(raw_text)
 
-    post_text = raw_text
-    if len(post_text) > 900:
-        post_text = post_text[:897] + "..."
-
-    calendar_title = re.sub(r"<[^>]+>", "", raw_text.split("\n")[0])[:80].strip() or "Поход"
+    calendar_title = strip_html(raw_text.split("\n")[0])[:80].strip() or "Поход"
     start_date = payload.get("startDate") or date.today().isoformat()
     n_days = payload.get("nDays", 1)
 
@@ -498,7 +551,6 @@ async def handle_web_app(message: types.Message, state: FSMContext):
         title=calendar_title,
         start_date=start_date,
         n_days=n_days,
-        description=raw_text,
     )
     safe_calendar_link = calendar_link.replace("&", "&amp;")
 
@@ -507,7 +559,14 @@ async def handle_web_app(message: types.Message, state: FSMContext):
         "\n#veloclubcaravan"
     )
     cal_button = f'\n\n<a href="{safe_calendar_link}">📅 Добавить в Google Calendar</a>'
-    post_html = post_text + footer + cal_button
+
+    # Лимит подписи Telegram ~1024; резерв под footer + кнопку
+    CAPTION_LIMIT = 1024
+    reserve = len(footer) + len(cal_button) + 8
+    body_limit = max(100, CAPTION_LIMIT - reserve)
+
+    post_body = truncate_html_safe(raw_text, body_limit)
+    post_html = post_body + footer + cal_button
 
     await state.update_data(
         post_html=post_html,
@@ -661,6 +720,5 @@ def main():
 
 if __name__ == "__main__":
     main()
-
 
 
